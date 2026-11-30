@@ -30,7 +30,7 @@
     "migrate:down:all": "node-pg-migrate down --count 10000"
   },
   "dependencies": {
-    "@sentry/node": "10.68.0",
+    "@sentry/node": "11.19.0",
     "@stellar/stellar-sdk": "^15.0.1",
     "@types/bcrypt": "^6.0.0",
     "@types/nodemailer": "^8.0.0",
