@@ -40,7 +40,7 @@
     "drizzle-kit": "^0.31.10",
     "drizzle-orm": "^0.45.2",
     "express": "^4.19.2",
-    "ioredis": "^5.10.1",
+    "ioredis": "^6.1.0",
     "jsonwebtoken": "^9.0.3",
     "node-cron": "^3.0.3",
     "nodemailer": "^8.0.6",
