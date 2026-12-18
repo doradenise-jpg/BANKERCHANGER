@@ -1,4 +1,4 @@
-import request from 'supertest';
+import request from '../helpers/openapi-test-request';
 import app from '../../src/index';
 import * as authService from '../../src/services/auth.service';
 import { redis } from '../../src/services/cache.service';

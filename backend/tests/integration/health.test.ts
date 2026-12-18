@@ -1,4 +1,4 @@
-import request from 'supertest';
+import request from '../helpers/openapi-test-request';
 import app from '../../src/index';
 import { pool } from '../../src/config/db';
 import { redis } from '../../src/config/redis';

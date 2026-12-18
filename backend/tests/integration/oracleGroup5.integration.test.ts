@@ -1,4 +1,4 @@
-import request from 'supertest';
+import request from '../helpers/openapi-test-request';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 import { Keypair } from '@stellar/stellar-sdk';

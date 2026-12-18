@@ -44,7 +44,7 @@ jest.mock('../../src/services/redis-lua', () => ({
   incrWithExpire: jest.fn().mockResolvedValue(1),
 }));
 
-import request from 'supertest';
+import request from '../helpers/openapi-test-request';
 import { incrWithExpire } from '../../src/services/redis-lua';
 import { errorMiddleware } from '../../src/middleware/error.middleware';
 

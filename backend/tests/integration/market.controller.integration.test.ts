@@ -1,5 +1,5 @@
 import { describe, it, expect, jest, beforeEach } from '@jest/globals';
-import request from 'supertest';
+import request from '../helpers/openapi-test-request';
 import app from '../../src/index';
 
 // Mock MarketService so tests don't need a real DB

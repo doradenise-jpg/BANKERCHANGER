@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from '@jest/globals';
 import express from 'express';
-import request from 'supertest';
+import request from '../helpers/openapi-test-request';
 import treasuryGroup7Router from '../../src/routes/treasuryGroup7.routes';
 import { errorMiddleware } from '../../src/middleware/error.middleware';
 

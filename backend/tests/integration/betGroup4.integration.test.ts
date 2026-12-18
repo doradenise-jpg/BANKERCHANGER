@@ -1,4 +1,4 @@
-import request from 'supertest';
+import request from '../helpers/openapi-test-request';
 import express from 'express';
 import betGroup4Router from '../../src/routes/betGroup4.routes';
 import { errorMiddleware } from '../../src/middleware/error.middleware';
