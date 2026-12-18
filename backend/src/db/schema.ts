@@ -190,6 +190,7 @@ export const users = pgTable(
   {
     id: text('id').primaryKey(),
     email: text('email').notNull().unique(),
+    stellar_address: text('stellar_address'),
     password_hash: text('password_hash').notNull(),
     email_verified: boolean('email_verified').default(false),
     two_factor_enabled: boolean('two_factor_enabled').default(false),

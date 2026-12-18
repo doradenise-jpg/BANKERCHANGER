@@ -14,10 +14,10 @@ export function rateLimit(opts: RateLimitOptions) {
   const windowSec = Math.ceil(opts.windowMs / 1000);
 
   return async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
-    const id =
-      opts.keyBy === 'userId'
-        ? (req as Request & { user?: { id: string } }).user?.id ?? req.ip
-        : req.ip;
+    const requestWithUserId = req as Request & { user?: { id: string }; userId?: string };
+    const id = opts.keyBy === 'userId'
+      ? requestWithUserId.user?.id ?? requestWithUserId.userId ?? req.ip
+      : req.ip;
 
     const key = `rl:${opts.keyPrefix ?? req.path}:${id}`;
 

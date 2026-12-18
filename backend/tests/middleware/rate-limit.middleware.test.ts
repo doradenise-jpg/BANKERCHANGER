@@ -115,6 +115,18 @@ describe('rateLimit middleware', () => {
         60,
       );
     });
+
+    it('uses the authenticated admin userId when present', async () => {
+      mockIncrWithExpire.mockResolvedValue(1);
+      const { req, res, next } = makeReqRes();
+      (req as Request & { userId: string }).userId = 'admin-42';
+      await mw(req, res, next);
+      expect(mockIncrWithExpire).toHaveBeenCalledWith(
+        expect.any(Object),
+        'rl:/auth/login:admin-42',
+        60,
+      );
+    });
   });
 
   describe('window reset', () => {

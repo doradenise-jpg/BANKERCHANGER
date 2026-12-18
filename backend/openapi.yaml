@@ -3034,6 +3034,57 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse500' }
 
+  /api/admin/users/export:
+    get:
+      summary: Stream selected user data as CSV
+      operationId: exportRegisteredUsers
+      tags: [Admin]
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: columns
+          schema:
+            type: string
+            example: email,wallet,created_at,bet_count
+          description: Comma-separated subset of email, wallet, created_at, and bet_count.
+      responses:
+        '200':
+          description: CSV file stream
+          content:
+            text/csv:
+              schema: { type: string }
+        '400':
+          description: Invalid columns
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse400' }
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse401' }
+        '403':
+          description: Admin access required
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse403' }
+        '413':
+          description: Export exceeds the configured row limit
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse429' }
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse500' }
+
   /api/admin/export/users:
     get:
       summary: Stream users CSV export

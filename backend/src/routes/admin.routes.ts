@@ -3,6 +3,8 @@ import { AppError } from '../utils/AppError';
 import { flagDispute, investigateDispute, cancelMarket, resolveDispute, listDisputes, processRefunds, bulkPause, bulkCancel } from '../api/controllers/AdminController';
 import {
   logExportAudit,
+  parseUserExportColumns,
+  streamRegisteredUsersExport,
   streamUsersExport,
   streamTradesExport,
   streamTreasuryExport,
@@ -10,11 +12,18 @@ import {
 } from '../services/export.service';
 import { sendExportReadyEmail } from '../services/email.service';
 import { flushOracleWhitelistCache } from '../oracle/OracleService';
-import { requireAdmin } from '../middleware/admin.middleware';
+import { requireAdmin } from '../middleware/requireAdminJwt.middleware';
+import { rateLimit } from '../middleware/rate-limit.middleware';
 import { auditLog } from '../services/auditLog.service';
 import { pool } from '../config/db';
 
 const router = Router();
+const userExportRateLimit = rateLimit({
+  windowMs: 60_000,
+  max: 5,
+  keyBy: 'userId',
+  keyPrefix: 'admin-user-export',
+});
 
 /**
  * POST /api/admin/webhooks/:id/retry
@@ -343,6 +352,49 @@ router.post('/markets/bulk-pause', requireAdmin, async (req: Request, res: Respo
  */
 router.post('/markets/bulk-cancel', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try { await bulkCancel(req, res); } catch (err) { next(err); }
+});
+
+/**
+ * @swagger
+ * /admin/users/export:
+ *   get:
+ *     summary: Stream selected user data as CSV (admin only)
+ *     operationId: exportRegisteredUsers
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: columns
+ *         schema:
+ *           type: string
+ *           example: email,wallet,created_at,bet_count
+ *         description: Comma-separated subset of email, wallet, created_at, and bet_count.
+ *     responses:
+ *       200:
+ *         description: CSV file stream
+ *         content:
+ *           text/csv:
+ *             schema:
+ *               type: string
+ *       400:
+ *         description: Invalid columns
+ *       401:
+ *         description: Unauthorized
+ *       413:
+ *         description: Export exceeds the configured row limit
+ *       429:
+ *         description: Rate limit exceeded
+ */
+router.get('/users/export', requireAdmin, userExportRateLimit, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const adminId = (req as unknown as Record<string, unknown>).userId as string;
+    const columns = parseUserExportColumns(req.query.columns);
+    await logExportAudit(adminId, 'users', { columns });
+    await streamRegisteredUsersExport(res, columns);
+  } catch (err) {
+    next(err);
+  }
 });
 
 /**
