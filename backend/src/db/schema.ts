@@ -38,6 +38,7 @@ export const markets = pgTable(
     lock_before_secs: integer('lock_before_secs').default(3600),
     created_at: timestamp('created_at', { withTimezone: true }).defaultNow(),
     updated_at: timestamp('updated_at', { withTimezone: true }).defaultNow(),
+    deleted_at: timestamp('deleted_at', { withTimezone: true }),
     ledger_sequence: integer('ledger_sequence').default(0),
   },
   (table) => ({

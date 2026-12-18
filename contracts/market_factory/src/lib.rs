@@ -30,6 +30,8 @@ const DEFAULT_ADMIN_TIMELOCK_SECS: u64 = 86_400;
 /// A fight must be at least 1 hour (3 600 s) in the future so that a meaningful
 /// betting window can open before the market locks.
 pub(crate) const MIN_MARKET_DURATION: u64 = 3_600;
+/// Markets may be scheduled no more than one year after the current ledger time.
+pub(crate) const MAX_MARKET_DURATION_SECS: u64 = 31_536_000;
 const ORACLE_WHITELIST: &str = "ORACLE_WHITELIST";
 const PAUSED: &str = "PAUSED";
 const DEFAULT_CONFIG: &str = "DEFAULT_CONFIG";
@@ -222,6 +224,14 @@ impl MarketFactory {
         // Enforce a minimum betting window: the fight must be scheduled at least
         // MIN_MARKET_DURATION seconds from now so bettors have time to participate.
         if fight.scheduled_at <= env.ledger().timestamp().saturating_add(MIN_MARKET_DURATION) {
+            return Err(ContractError::InvalidFightDate);
+        }
+        if fight.scheduled_at
+            > env
+                .ledger()
+                .timestamp()
+                .saturating_add(MAX_MARKET_DURATION_SECS)
+        {
             return Err(ContractError::InvalidFightDate);
         }
         if fight.fighter_a.len() == 0 || fight.fighter_b.len() == 0 {
@@ -1224,7 +1234,9 @@ mod tests {
 // ============================================================
 #[cfg(test)]
 mod scheduled_at_validation_tests {
-    use crate::{MarketFactory, MarketFactoryClient, MIN_MARKET_DURATION};
+    use crate::{
+        MarketFactory, MarketFactoryClient, MAX_MARKET_DURATION_SECS, MIN_MARKET_DURATION,
+    };
     use boxmeout_shared::errors::ContractError;
     use boxmeout_shared::types::{FactoryConfig, FightDetails, MarketConfig};
     use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, String};
@@ -1462,6 +1474,40 @@ mod scheduled_at_validation_tests {
             err,
             ContractError::WasmHashNotSet,
             "Large future timestamp (1 year) must pass date validation and fail only on WasmHashNotSet"
+        );
+    }
+
+    #[test]
+    fn test_timestamp_beyond_max_market_duration_is_rejected() {
+        let (env, client) = setup();
+        init_factory(&env, &client);
+
+        let future_ts = env.ledger().timestamp() + MAX_MARKET_DURATION_SECS + 1;
+        let fight = fight_with_timestamp(&env, future_ts);
+        let caller = Address::generate(&env);
+        let result = client.try_create_market(&caller, &fight, &sample_market_config(), &None);
+
+        assert_eq!(
+            result.unwrap_err().unwrap(),
+            ContractError::InvalidFightDate,
+            "Timestamp beyond MAX_MARKET_DURATION_SECS must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_timestamp_at_max_market_duration_passes_validation() {
+        let (env, client) = setup();
+        init_factory(&env, &client);
+
+        let future_ts = env.ledger().timestamp() + MAX_MARKET_DURATION_SECS;
+        let fight = fight_with_timestamp(&env, future_ts);
+        let caller = Address::generate(&env);
+        let result = client.try_create_market(&caller, &fight, &sample_market_config(), &None);
+
+        assert_eq!(
+            result.unwrap_err().unwrap(),
+            ContractError::WasmHashNotSet,
+            "Timestamp at MAX_MARKET_DURATION_SECS must pass date validation"
         );
     }
 }

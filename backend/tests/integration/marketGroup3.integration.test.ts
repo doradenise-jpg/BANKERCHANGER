@@ -73,6 +73,21 @@ describe('API Module Group 3: Market Discovery & Lifecycle Endpoints', () => {
       expect(res.body.success).toBe(true);
       expect(res.body.data.markets).toHaveLength(2);
       expect(res.body.data.pagination.total).toBe(2);
+      expect((pool.query as jest.Mock).mock.calls[0][0]).toContain('deleted_at IS NULL');
+    });
+
+    it('excludes soft-deleted markets when no status filter is supplied', async () => {
+      (pool.query as jest.Mock)
+        .mockResolvedValueOnce({ rows: [{ count: '1' }] })
+        .mockResolvedValueOnce({
+          rows: [{ market_id: 'm1', fighter_a: 'Tyson', fighter_b: 'Paul', status: 'open' }],
+        });
+
+      const res = await request(app).get('/api/v2/markets').query({ page: 1, limit: 10 });
+
+      expect(res.status).toBe(200);
+      expect((pool.query as jest.Mock).mock.calls[0][0]).toContain('WHERE deleted_at IS NULL');
+      expect((pool.query as jest.Mock).mock.calls[1][0]).toContain('WHERE deleted_at IS NULL');
     });
 
     it('rejects invalid status filter with 422', async () => {

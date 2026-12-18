@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS markets (
   oracle_used      TEXT,
   created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  deleted_at       TIMESTAMPTZ,
   ledger_sequence  INTEGER     NOT NULL DEFAULT 0
 );
 

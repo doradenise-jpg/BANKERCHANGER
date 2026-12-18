@@ -67,28 +67,28 @@ export interface DbAdapter {
 }
 
 function buildMarketWhere(filters?: MarketFilters): { sql: string; values: unknown[] } {
-  const whereClauses: string[] = [];
+  const whereClauses: string[] = ['m.deleted_at IS NULL'];
   const values: unknown[] = [];
 
   if (filters?.status) {
     values.push(filters.status);
-    whereClauses.push(`status = $${values.length}`);
+    whereClauses.push(`m.status = $${values.length}`);
   }
   if (filters?.weight_class) {
     values.push(filters.weight_class);
-    whereClauses.push(`weight_class = $${values.length}`);
+    whereClauses.push(`m.weight_class = $${values.length}`);
   }
   if (filters?.fighter) {
     values.push(`%${filters.fighter}%`);
-    whereClauses.push(`(fighter_a ILIKE $${values.length} OR fighter_b ILIKE $${values.length})`);
+    whereClauses.push(`(m.fighter_a ILIKE $${values.length} OR m.fighter_b ILIKE $${values.length})`);
   }
   if (filters?.dateFrom) {
     values.push(filters.dateFrom);
-    whereClauses.push(`scheduled_at >= $${values.length}`);
+    whereClauses.push(`m.scheduled_at >= $${values.length}`);
   }
   if (filters?.dateTo) {
     values.push(filters.dateTo);
-    whereClauses.push(`scheduled_at <= $${values.length}`);
+    whereClauses.push(`m.scheduled_at <= $${values.length}`);
   }
 
   return {
@@ -98,9 +98,9 @@ function buildMarketWhere(filters?: MarketFilters): { sql: string; values: unkno
 }
 
 function marketOrderBy(filters?: MarketFilters): string {
-  if (filters?.sort === 'date_desc') return 'ORDER BY scheduled_at DESC';
-  if (filters?.sort === 'pool_desc') return 'ORDER BY total_pool DESC';
-  return 'ORDER BY scheduled_at ASC';
+  if (filters?.sort === 'date_desc') return 'ORDER BY m.scheduled_at DESC';
+  if (filters?.sort === 'pool_desc') return 'ORDER BY m.total_pool DESC';
+  return 'ORDER BY m.scheduled_at ASC';
 }
 
 type MarketDbRow = Omit<Market, 'scheduled_at' | 'created_at' | 'updated_at' | 'resolved_at'> & {
@@ -140,7 +140,7 @@ async function queryMarketsPage(
        ${whereSql} ${marketOrderBy(filters)} LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
       [...values, pagination.limit, offset],
     ),
-    marketQuery(`SELECT COUNT(*) AS total FROM markets ${whereSql}`, values),
+    marketQuery(`SELECT COUNT(*) AS total FROM markets m ${whereSql}`, values),
   ]);
   const total = Number(countResult.rows[0]?.total ?? 0);
 
@@ -181,7 +181,7 @@ export const defaultDbAdapter: DbAdapter = {
          FROM bets
          GROUP BY market_id
        ) b ON m.market_id = b.market_id
-       WHERE m.market_id = $1`,
+       WHERE m.market_id = $1 AND m.deleted_at IS NULL`,
       [market_id],
     );
     if (rows.length === 0) return null;

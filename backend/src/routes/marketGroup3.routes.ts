@@ -99,7 +99,7 @@ router.get(
       const limit = query.limit || 20;
       const offset = (page - 1) * limit;
 
-      const whereClauses: string[] = [];
+      const whereClauses: string[] = ['deleted_at IS NULL'];
       const values: unknown[] = [];
 
       if (query.status) {
@@ -182,7 +182,10 @@ router.get(
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const { id } = req.params;
-      const result = await pool.query('SELECT * FROM markets WHERE market_id = $1', [id]);
+      const result = await pool.query(
+        'SELECT * FROM markets WHERE market_id = $1 AND deleted_at IS NULL',
+        [id],
+      );
 
       if (result.rows.length === 0) {
         throw AppError.notFound(`Market with id '${id}' not found`);

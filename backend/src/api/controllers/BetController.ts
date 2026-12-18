@@ -243,6 +243,13 @@ export const placeBet = async (
         );
       }
 
+      const lockThreshold =
+        new Date(market.scheduled_at).getTime() -
+        Number(market.lock_before_secs) * 1000;
+      if (Date.now() >= lockThreshold) {
+        throw AppError.badRequest('Betting is closed for this market');
+      }
+
       const betAmountBig = BigInt(amount);
       const totalPoolBig = BigInt(market.total_pool ?? '0');
       const sidePoolCol =
