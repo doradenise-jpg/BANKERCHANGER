@@ -1,6 +1,7 @@
 import express, { Request, Response } from 'express';
 import cors from 'cors';
 import { getInvoices, getInvoiceById } from './db';
+import { getHealthState } from './health';
 import { getPollerHealth } from './poller';
 
 const app = express();
@@ -11,13 +12,21 @@ app.use(express.json());
 app.get('/health', (req: Request, res: Response) => {
   try {
     const health = getPollerHealth();
+    const indexerHealth = getHealthState();
+    const isReady = health.isRunning && indexerHealth.lastLedger !== null;
+    const status = isReady
+      ? 'healthy'
+      : indexerHealth.lastLedger === null
+        ? 'starting'
+        : 'unhealthy';
     
-    // Return 200 if poller is running, 503 if not
-    const statusCode = health.isRunning ? 200 : 503;
+    const statusCode = isReady ? 200 : 503;
     
     res.status(statusCode).json({
-      success: statusCode === 200,
-      status: health.isRunning ? 'healthy' : 'unhealthy',
+      success: isReady,
+      status,
+      lastLedger: indexerHealth.lastLedger,
+      cursorAge: indexerHealth.cursorAge,
       poller: {
         isRunning: health.isRunning,
         consecutiveFailures: health.consecutiveFailures,
