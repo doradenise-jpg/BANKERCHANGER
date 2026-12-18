@@ -170,6 +170,8 @@ log('error', 'Poll failed, scheduling retry', {
 {
   "success": true,
   "status": "healthy",
+  "lastLedger": 12345,
+  "cursorAge": 1200,
   "poller": {
     "isRunning": true,
     "consecutiveFailures": 0,
@@ -186,6 +188,8 @@ log('error', 'Poll failed, scheduling retry', {
 {
   "success": true,
   "status": "healthy",
+  "lastLedger": 12345,
+  "cursorAge": 64500,
   "poller": {
     "isRunning": true,
     "consecutiveFailures": 3,
@@ -202,13 +206,15 @@ log('error', 'Poll failed, scheduling retry', {
 {
   "success": false,
   "status": "unhealthy",
+  "lastLedger": null,
+  "cursorAge": null,
   "poller": { ... }
 }
 ```
 
 **HTTP Status Codes:**
-- `200 OK` – Poller running, can index events
-- `503 Service Unavailable` – Poller stopped, data loss risk
+- `200 OK` – Poller running and at least one ledger has been indexed
+- `503 Service Unavailable` – Poller stopped or no ledger has been indexed yet
 
 ## Configuration
 
