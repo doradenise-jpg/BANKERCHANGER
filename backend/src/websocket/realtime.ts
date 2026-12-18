@@ -10,6 +10,11 @@ import { toMarketEventDTO } from '../dto/market.dto';
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
+const JWT_SECRETS = [
+  process.env.JWT_ACCESS_SECRET ?? process.env.JWT_SECRET ?? 'dev-jwt-secret-change-me',
+  process.env.JWT_ACCESS_SECRET_SECONDARY,
+  process.env.JWT_SECRET_SECONDARY,
+].filter((secret): secret is string => !!secret);
 const AUTH_TIMEOUT_MS = 5_000; // 5 seconds to send auth message
 
 // ---------------------------------------------------------------------------
@@ -357,15 +362,18 @@ export class ActivityFeed {
     if (!jwtSecret) return null;
 
     try {
-      const payload = jwt.verify(token, jwtSecret) as jwt.JwtPayload;
-      if (payload.type === 'access') return 'full';
-      if (
-        payload.sub === 'public-market-feed' &&
-        payload.type === 'ws_activity' &&
-        payload.scope === 'market_activity:read'
-      )
-        return 'activity';
-      return null;
+      let verified = false;
+      for (const secret of JWT_SECRETS) {
+        try {
+          jwt.verify(token, secret);
+          verified = true;
+          break;
+        } catch {
+          // Try the next configured verification secret.
+        }
+      }
+      if (!verified) throw new Error('Invalid token');
+      return true;
     } catch {
       return null;
     }

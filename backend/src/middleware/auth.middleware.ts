@@ -2,7 +2,7 @@ import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import * as authService from '../services/auth.service';
 import { AppError } from '../utils/AppError';
-import { getEnv } from '../config/env';
+import { verifyJwtWithSecrets } from '../services/jwt-secrets.service';
 
 export async function requireAuth(req: Request, _res: Response, next: NextFunction): Promise<void> {
   try {
@@ -12,8 +12,7 @@ export async function requireAuth(req: Request, _res: Response, next: NextFuncti
     }
 
     const token = authHeader.slice(7);
-    const { JWT_SECRET } = getEnv();
-    const payload = jwt.verify(token, JWT_SECRET) as jwt.JwtPayload;
+    const payload = verifyJwtWithSecrets(token, 'access') as jwt.JwtPayload;
 
     if (payload.type !== 'access') {
       throw new AppError(401, 'Invalid token type');

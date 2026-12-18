@@ -23,7 +23,7 @@ import { requireAuth } from '../middleware/auth.middleware';
 import { rateLimit } from '../middleware/rate-limit.middleware';
 import { AppError } from '../utils/AppError';
 import { pool } from '../config/db';
-import { getEnv } from '../config/env';
+import { jwtSigningSecret, verifyJwtWithSecrets } from '../services/jwt-secrets.service';
 
 const router = Router();
 
@@ -166,13 +166,12 @@ router.post(
         throw new AppError(401, 'Invalid email or password');
       }
 
-      const env = getEnv();
       const sessionVersion = user.session_version ?? 0;
 
       if (user.mfa_enabled) {
         const tempToken = jwt.sign(
           { sub: user.id, type: 'temp_mfa', sv: sessionVersion },
-          env.JWT_SECRET,
+          jwtSigningSecret('temp_mfa'),
           { expiresIn: '5m' }
         );
 
@@ -187,13 +186,13 @@ router.post(
 
       const accessToken = jwt.sign(
         { sub: user.id, type: 'access', role: user.role || 'user', sv: sessionVersion },
-        env.JWT_SECRET,
+        jwtSigningSecret('access'),
         { expiresIn: '15m' }
       );
 
       const refreshToken = jwt.sign(
         { sub: user.id, type: 'refresh', sv: sessionVersion },
-        env.JWT_REFRESH_SECRET || env.JWT_SECRET,
+        jwtSigningSecret('refresh'),
         { expiresIn: '7d' }
       );
 
@@ -229,12 +228,9 @@ router.post(
   async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const { refreshToken } = req.body;
-      const env = getEnv();
-      const secret = env.JWT_REFRESH_SECRET || env.JWT_SECRET;
-
       let payload: jwt.JwtPayload;
       try {
-        payload = jwt.verify(refreshToken, secret) as jwt.JwtPayload;
+        payload = verifyJwtWithSecrets(refreshToken, 'refresh') as jwt.JwtPayload;
       } catch {
         throw new AppError(401, 'Invalid or expired refresh token');
       }
@@ -260,7 +256,7 @@ router.post(
 
       const newAccessToken = jwt.sign(
         { sub: user.id, type: 'access', role: user.role || 'user', sv: user.session_version ?? 0 },
-        env.JWT_SECRET,
+        jwtSigningSecret('access'),
         { expiresIn: '15m' }
       );
 
@@ -326,11 +322,9 @@ router.post(
   async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const { tempToken, code } = req.body;
-      const env = getEnv();
-
       let payload: jwt.JwtPayload;
       try {
-        payload = jwt.verify(tempToken, env.JWT_SECRET) as jwt.JwtPayload;
+        payload = verifyJwtWithSecrets(tempToken, 'temp_mfa') as jwt.JwtPayload;
       } catch {
         throw new AppError(401, 'Invalid or expired temporary MFA token');
       }
@@ -366,13 +360,13 @@ router.post(
       const sessionVersion = user.session_version ?? 0;
       const accessToken = jwt.sign(
         { sub: user.id, type: 'access', role: user.role || 'user', sv: sessionVersion },
-        env.JWT_SECRET,
+        jwtSigningSecret('access'),
         { expiresIn: '15m' }
       );
 
       const refreshToken = jwt.sign(
         { sub: user.id, type: 'refresh', sv: sessionVersion },
-        env.JWT_REFRESH_SECRET || env.JWT_SECRET,
+        jwtSigningSecret('refresh'),
         { expiresIn: '7d' }
       );
 
