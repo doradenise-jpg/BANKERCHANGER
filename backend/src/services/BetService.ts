@@ -5,7 +5,7 @@
 
 import type { Bet } from '../models/Bet';
 import { pool } from '../config/db';
-import { cacheDeletePattern } from './cache.service';
+import { cacheDelete, cacheDeletePattern, invalidateTag, CACHE_TAGS } from './cache.service';
 import { AppError } from '../utils/AppError';
 import { Address } from '@stellar/stellar-sdk';
 import { invokeContract } from './StellarService';
@@ -70,28 +70,9 @@ export async function recordBet(
 
   const amount_xlm = Number(amount) / 10_000_000;
 
-  // ── Layer 1: Redis distributed lock ───────────────────────────────────────
-  // Prevents two concurrent requests from processing bets for the same market
-  // simultaneously at the application layer.
-  const LOCK_KEY = `bet:lock:${market_id}`;
-  const LOCK_TTL_SECS = 10;
-  const MAX_LOCK_RETRIES = 3;
-  const LOCK_RETRY_DELAY_MS = 100;
-
-  let lock = null;
-  for (let attempt = 0; attempt < MAX_LOCK_RETRIES; attempt++) {
-    lock = await acquireLock({ key: LOCK_KEY, ttl: LOCK_TTL_SECS });
-    if (lock) break;
-    if (attempt < MAX_LOCK_RETRIES - 1) {
-      await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_DELAY_MS));
-    }
-  }
-
-  if (!lock) {
-    throw AppError.conflict('Service temporarily busy, please retry');
-  }
-
-  let bet!: QueryResultRow;
+  const client = await pool.connect();
+  let bet: any;
+  let inserted = false;
 
   try {
     // ── Layer 2: PostgreSQL row-level lock ─────────────────────────────────
@@ -101,64 +82,36 @@ export async function recordBet(
     for (let attempt = 0; attempt < 50; attempt++) {
       const client = await pool.connect();
 
-      try {
-        await client.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
+    const result = await client.query(
+      `INSERT INTO bets (market_id, bettor_address, side, amount, amount_xlm, tx_hash, ledger_sequence)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (tx_hash) DO NOTHING
+       RETURNING *`,
+      [market_id, bettor_address, side, amount, amount_xlm, tx_hash, ledger_sequence],
+    );
 
-        // Lock the market row for the duration of this transaction so no other
-        // concurrent transaction can read or write stale pool state.
-        const marketLockResult = await client.query(
-          'SELECT market_id FROM markets WHERE market_id = $1 FOR UPDATE',
-          [market_id],
-        );
-        if (marketLockResult.rows.length === 0) {
-          throw AppError.notFound(`Market not found: ${market_id}`);
-        }
-
-        const result = await client.query(
-          `INSERT INTO bets (market_id, bettor_address, side, amount, amount_xlm, tx_hash, ledger_sequence)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
-         ON CONFLICT (tx_hash) DO NOTHING
-         RETURNING *`,
-          [
-            market_id,
-            bettor_address,
-            side,
-            amount,
-            amount_xlm,
-            tx_hash,
-            ledger_sequence,
-          ],
-        );
-
-        if (result.rows.length > 0) {
-          bet = result.rows[0];
-          // Invalidate cache only on new insert
-          await cacheDeletePattern(`market:${market_id}*`);
-          await cacheDeletePattern('platform:stats');
-        } else {
-          // Conflict occurred - fetch existing row
-          const existing = await client.query(
-            'SELECT * FROM bets WHERE tx_hash = $1',
-            [tx_hash],
-          );
-          bet = existing.rows[0];
-        }
-
-        await client.query('COMMIT');
-      } catch (err) {
-        await client.query('ROLLBACK');
-        if ((err as { code?: string }).code === '40001' && attempt < 49)
-          continue;
-        throw err;
-      } finally {
-        client.release();
-      }
-      break;
+    if (result.rows.length > 0) {
+      bet = result.rows[0];
+      inserted = true;
+      // Invalidate cache only on new insert
+      await cacheDeletePattern(`market:${market_id}*`);
+      await cacheDeletePattern('platform:stats');
+    } else {
+      // Conflict occurred - fetch existing row
+      const existing = await client.query(
+        'SELECT * FROM bets WHERE tx_hash = $1',
+        [tx_hash],
+      );
+      bet = existing.rows[0];
     }
   } finally {
     // Always release the Redis lock — even on error — so the next request
     // can acquire it immediately rather than waiting for TTL expiry.
     await lock.release();
+  }
+
+  if (inserted) {
+    await invalidateTag(CACHE_TAGS.marketLists);
   }
 
   return {

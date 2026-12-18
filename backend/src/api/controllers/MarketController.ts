@@ -277,7 +277,12 @@ export async function streamMarketOdds(
     }
   }, INTERVAL_MS);
 
-  req.on('close', () => {
-    clearInterval(timer);
-  });
+    await OracleService.submitFightResult(market.match_id, winning_outcome);
+    await MarketService.invalidateMarketListCache();
+
+    const updated = await MarketService.db().findMarketById(market_id);
+    res.status(200).json(updated);
+  } catch (err) {
+    next(err);
+  }
 }

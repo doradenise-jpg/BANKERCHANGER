@@ -23,6 +23,8 @@ jest.mock('../../src/config/db', () => ({
 
 // Mock Redis
 jest.mock('../../src/services/cache.service', () => ({
+  invalidateTag: jest.fn().mockResolvedValue(undefined),
+  CACHE_TAGS: { marketLists: 'markets:list' },
   redis: {
     ttl: jest.fn().mockResolvedValue(60),
     ping: jest.fn().mockResolvedValue('PONG'),

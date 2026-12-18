@@ -9,7 +9,9 @@ import { logger } from '../utils/logger';
 
 export { redis };
 
-import { cacheHitsTotal, cacheMissesTotal } from './metrics.service';
+export const CACHE_TAGS = {
+  marketLists: 'markets:list',
+} as const;
 
 /**
  * Get a value from cache by key.
@@ -73,6 +75,13 @@ export async function delPattern(pattern: string): Promise<void> {
   } catch (err) {
     logger.warn({ err, pattern }, 'cache.delPattern: Redis unavailable, bypassing cache');
   }
+}
+
+/**
+ * Invalidate all cache keys whose namespace matches the supplied tag.
+ */
+export async function invalidateTag(tag: string): Promise<void> {
+  await delPattern(`${tag}:*`);
 }
 
 /**

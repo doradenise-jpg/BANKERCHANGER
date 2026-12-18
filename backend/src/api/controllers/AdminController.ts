@@ -9,9 +9,13 @@ import { AppError } from '../../utils/AppError';
 import * as StellarService from '../../services/StellarService';
 import * as BetService from '../../services/BetService';
 import * as OracleService from '../../oracle/OracleService';
-import { decrypt } from '../../services/crypto.service';
-import { verifyToken } from '../../services/totp.service';
-import { db, bulkPauseMarkets, bulkCancelMarkets, updateMarketStatus } from '../../services/MarketService';
+import {
+  db,
+  bulkPauseMarkets,
+  bulkCancelMarkets,
+  updateMarketStatus,
+  invalidateMarketListCache,
+} from '../../services/MarketService';
 import { pool } from '../../config/db';
 import { auditLog } from '../../services/auditLog.service';
 import { enqueueWebhookEvent } from '../../services/webhookDelivery.service';
@@ -326,6 +330,15 @@ export async function resolveDispute(
   } finally {
     client.release();
   }
+
+  // Update market outcome and set status back to resolved
+  await pool.query(
+    `UPDATE markets
+     SET outcome = $1, status = 'resolved', resolved_at = NOW(), updated_at = NOW()
+     WHERE market_id = $2`,
+    [final_outcome, market_id],
+  );
+  await invalidateMarketListCache();
 
   const updatedMarket = await db().findMarketById(market_id);
   await auditLog.write({

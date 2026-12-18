@@ -280,6 +280,8 @@ export interface MarketListResult {
   hasNextPage: boolean;
 }
 
+const MARKET_LIST_CACHE_TTL_SECONDS = 30;
+
 export interface MarketOdds {
   odds_a: number;   // Implied probability in basis points
   odds_b: number;
@@ -368,11 +370,7 @@ export async function getMarkets(
   const sortKey = filters?.sort ?? 'date_asc';
   const page = pagination?.page ?? 1;
   const limit = pagination?.limit ?? 50;
-  const baseCacheKey = `markets:${statusKey}:${weightKey}:${page}:${limit}`;
-  const hasExtendedFilters = Boolean(fighterKey || dateFromKey || dateToKey || sortKey !== 'date_asc');
-  const cacheKey = hasExtendedFilters
-    ? `${baseCacheKey}:${fighterKey}:${dateFromKey}:${dateToKey}:${sortKey}`
-    : baseCacheKey;
+  const cacheKey = `${cache.CACHE_TAGS.marketLists}:${statusKey}:${weightKey}:${fighterKey}:${dateFromKey}:${dateToKey}:${sortKey}:${page}:${limit}`;
   const cached = await cache.get<MarketListResult>(cacheKey);
   if (cached) return cached;
 
@@ -419,8 +417,12 @@ export async function getMarkets(
     }
   }
 
-  await cache.set(cacheKey, result, 30);
+  await cache.set(cacheKey, result, MARKET_LIST_CACHE_TTL_SECONDS);
   return result;
+}
+
+export async function invalidateMarketListCache(): Promise<void> {
+  await cache.invalidateTag(cache.CACHE_TAGS.marketLists);
 }
 
 /**
@@ -455,8 +457,8 @@ export async function getRecentMarkets(): Promise<RecentMarketSummary[]> {
  */
 export async function invalidateMarketCache(market_id: string): Promise<void> {
   await cache.del(`market:${market_id}`);
-  await cache.delPattern(`markets:*`);
-  await cache.del(`market:${market_id}:stats:v2`);
+  await invalidateMarketListCache();
+  await cache.del(`market:${market_id}:stats`);
 }
 
 /**

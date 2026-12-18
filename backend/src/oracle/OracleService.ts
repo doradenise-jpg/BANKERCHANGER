@@ -9,7 +9,7 @@ import { Address, Keypair, xdr } from '@stellar/stellar-sdk';
 import { pool } from '../config/db';
 import { invokeContract } from '../services/StellarService';
 import { logger } from '../utils/logger';
-import { cacheGet, cacheSet, redis } from '../services/cache.service';
+import { cacheGet, cacheSet, redis, invalidateTag, CACHE_TAGS } from '../services/cache.service';
 import { incrWithExpire } from '../services/redis-lua';
 import { getLatestLedgerCloseTime } from '../indexer/StellarIndexer';
 import type { OracleReport } from '../models/OracleReport';
@@ -662,6 +662,9 @@ export async function runAutoLockMarketsJob(): Promise<{ locked: number; failed:
         logger.error({ err, market_id: market.market_id }, 'runAutoLockMarketsJob: error locking market');
         stats.failed++;
       }
+    }
+    if (stats.locked > 0) {
+      await invalidateTag(CACHE_TAGS.marketLists);
     }
   } catch (err) {
     logger.error({ err }, 'runAutoLockMarketsJob: failed to get ledger time or query markets for locking');

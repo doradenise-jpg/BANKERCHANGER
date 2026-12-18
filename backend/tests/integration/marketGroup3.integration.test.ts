@@ -3,6 +3,7 @@ import express from 'express';
 import jwt from 'jsonwebtoken';
 import marketGroup3Router from '../../src/routes/marketGroup3.routes';
 import { errorMiddleware } from '../../src/middleware/error.middleware';
+import { invalidateTag, CACHE_TAGS } from '../../src/services/cache.service';
 
 const app = express();
 app.use(express.json());
@@ -18,6 +19,8 @@ jest.mock('../../src/config/db', () => ({
 
 // Mock Redis cache service and Lua scripts
 jest.mock('../../src/services/cache.service', () => ({
+  invalidateTag: jest.fn().mockResolvedValue(undefined),
+  CACHE_TAGS: { marketLists: 'markets:list' },
   redis: {
     ttl: jest.fn().mockResolvedValue(60),
     ping: jest.fn().mockResolvedValue('PONG'),
@@ -145,6 +148,7 @@ describe('API Module Group 3: Market Discovery & Lifecycle Endpoints', () => {
       expect(res.status).toBe(201);
       expect(res.body.success).toBe(true);
       expect(res.body.data.market_id).toBe('mkt_new');
+      expect(invalidateTag).toHaveBeenCalledWith(CACHE_TAGS.marketLists);
     });
 
     it('rejects request without admin authorization token with 401', async () => {

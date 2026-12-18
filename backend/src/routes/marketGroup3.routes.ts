@@ -16,6 +16,7 @@ import { requireAdmin } from '../middleware/admin.middleware';
 import { rateLimit } from '../middleware/rate-limit.middleware';
 import { AppError } from '../utils/AppError';
 import { pool } from '../config/db';
+import { invalidateMarketListCache } from '../services/MarketService';
 
 const router = Router();
 
@@ -254,6 +255,8 @@ router.post(
         ]
       );
 
+      await invalidateMarketListCache();
+
       res.status(201).json({
         success: true,
         message: 'Market created successfully',
@@ -312,6 +315,8 @@ router.patch(
         `UPDATE markets SET status = 'locked', updated_at = NOW() WHERE market_id = $1 RETURNING *`,
         [id]
       );
+
+      await invalidateMarketListCache();
 
       res.status(200).json({
         success: true,

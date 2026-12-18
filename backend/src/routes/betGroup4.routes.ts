@@ -15,7 +15,7 @@ import { validateBody, validateParams, validateQuery } from '../middleware/valid
 import { rateLimit } from '../middleware/rate-limit.middleware';
 import { AppError } from '../utils/AppError';
 import { pool } from '../config/db';
-import { placeBet } from '../api/controllers/BetController';
+import { invalidateTag, CACHE_TAGS } from '../services/cache.service';
 
 const router = Router();
 
@@ -58,6 +58,59 @@ router.post(
   validateBody(placeBetGroup4BodySchema),
   placeBet
 
+        if (initialOddsBps > newOddsBps) {
+          const slippageBps = Number(((initialOddsBps - newOddsBps) * 10000n) / initialOddsBps);
+          if (max_slippage_bps !== undefined && slippageBps > max_slippage_bps) {
+            throw AppError.badRequest(
+              `Slippage exceeded: expected max ${max_slippage_bps} bps, calculated ${slippageBps} bps`
+            );
+          }
+        }
+      }
+
+      const txHash = idempotency_key ? `tx_${idempotency_key}` : `tx_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+
+      const betInsertRes = await client.query(
+        `INSERT INTO bets (
+          market_id, bettor_address, side, amount, amount_xlm,
+          tx_hash, ledger_sequence, placed_at, claimed
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), false)
+        RETURNING *`,
+        [
+          market_id,
+          bettor_address,
+          side,
+          amount,
+          Number(amount) / 10_000_000,
+          txHash,
+          1000,
+        ]
+      );
+
+      await client.query(
+        `UPDATE markets
+         SET ${sidePoolCol} = ${sidePoolCol} + $1,
+             total_pool = total_pool + $1,
+             updated_at = NOW()
+         WHERE market_id = $2`,
+        [amount, market_id]
+      );
+
+      await client.query('COMMIT');
+      await invalidateTag(CACHE_TAGS.marketLists);
+
+      res.status(201).json({
+        success: true,
+        message: 'Bet placed successfully',
+        data: betInsertRes.rows[0],
+      });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      next(err);
+    } finally {
+      client.release();
+    }
+  }
 );
 
 /**

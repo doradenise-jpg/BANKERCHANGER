@@ -61,6 +61,8 @@ jest.mock('../../src/services/cache.service', () => ({
   cacheGet: jest.fn().mockResolvedValue(undefined), // cache miss => always fetch
   cacheSet: jest.fn().mockResolvedValue(undefined),
   cacheDeletePattern: jest.fn().mockResolvedValue(undefined),
+  invalidateTag: jest.fn().mockResolvedValue(undefined),
+  CACHE_TAGS: { marketLists: 'markets:list' },
   redis: {
     incr: jest.fn().mockResolvedValue(1),
     expire: jest.fn().mockResolvedValue(1),
