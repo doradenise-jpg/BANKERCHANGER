@@ -40,7 +40,7 @@ export default function MarketDetailContent({ market_id }: { market_id: string }
     }
   }, [market_id, market?.status]);
 
-  if (isLoading) {
+  if (isLoading && !error) {
     return <MarketDetailSkeleton />;
   }
 
