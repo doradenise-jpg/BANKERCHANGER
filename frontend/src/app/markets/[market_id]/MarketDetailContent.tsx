@@ -8,6 +8,7 @@ import { CountdownTimer } from '../../../components/ui/CountdownTimer';
 import { FighterCard } from '../../../components/market/FighterCard';
 import { OddsDisplay } from '../../../components/market/OddsDisplay';
 import { MarketOddsBar } from '../../../components/market/MarketOddsBar';
+import { ShareMarketButtons } from '../../../components/market/ShareMarketButtons';
 import { BetForm } from '../../../components/bet/BetForm';
 import { BetList } from '../../../components/bet/BetList';
 import { stellarExplorerUrl } from '../../../services/wallet';
@@ -87,6 +88,13 @@ export default function MarketDetailContent({ market_id }: { market_id: string }
         </h1>
         <p className="text-sm text-gray-400">{market.venue}</p>
         <CountdownTimer targetDate={market.scheduled_at} label="Starts in" />
+        <ShareMarketButtons
+          fighterA={market.fighter_a}
+          fighterB={market.fighter_b}
+          oddsA={market.odds_a}
+          oddsB={market.odds_b}
+          url={`${process.env.NEXT_PUBLIC_BASE_URL || 'https://bankerchanger.com'}/markets/${market_id}`}
+        />
       </div>
 
       {/* Fighter cards side by side */}
