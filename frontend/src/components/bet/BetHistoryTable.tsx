@@ -197,7 +197,7 @@ export function BetHistoryTable({ bets, markets, onClaim, onRefund }: BetHistory
                       {payout !== null && payout >= 0 ? `${payout.toFixed(2)} XLM` : '—'}
                     </td>
                     <td className="py-3 pr-4 whitespace-nowrap text-xs text-gray-500">
-                      {new Date(bet.placed_at).toLocaleDateString()}
+                      {bet.placed_at ? new Date(bet.placed_at).toLocaleDateString() : 'Pending'}
                     </td>
                     <td className="py-3 whitespace-nowrap">{action}</td>
                   </tr>
