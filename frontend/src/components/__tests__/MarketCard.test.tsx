@@ -152,8 +152,8 @@ describe('MarketCard', () => {
   describe('navigation', () => {
     it('wraps the card in a link to the market detail page', () => {
       render(<MarketCard market={makeMarket({ market_id: 'mkt-42' })} />);
-      const link = screen.getByRole('link');
-      expect(link).toHaveAttribute('href', '/markets/mkt-42');
+      const link = document.querySelector('a[href="/markets/mkt-42"]');
+      expect(link).toBeInTheDocument();
     });
   });
 

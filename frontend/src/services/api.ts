@@ -114,6 +114,8 @@ export interface MarketFilters {
   status?: string;
   weight_class?: string;
   search?: string;
+  /** Substring match against fighter_a or fighter_b (server-side ILIKE) */
+  fighter?: string;
   sort?: 'date_asc' | 'date_desc' | 'pool_desc';
 }
 
@@ -142,6 +144,7 @@ export async function fetchMarkets(
   if (filters?.status) params.set('status', filters.status);
   if (filters?.weight_class) params.set('weight_class', filters.weight_class);
   if (filters?.search) params.set('search', filters.search);
+  if (filters?.fighter) params.set('fighter', filters.fighter);
   if (filters?.sort) params.set('sort', filters.sort);
   if (pagination?.page) params.set('page', pagination.page.toString());
   if (pagination?.limit) params.set('limit', pagination.limit.toString());

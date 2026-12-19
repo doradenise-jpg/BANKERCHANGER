@@ -21,15 +21,29 @@ export function MarketCard({ market, isNew = false }: MarketCardProps): JSX.Elem
   const betCount = (market as any).bet_count ? Number((market as any).bet_count).toLocaleString() : '0';
 
   return (
-    <Link
-      href={`/markets/${market.market_id}`}
-      className="block bg-gray-900 rounded-xl p-4 hover:bg-gray-800 transition-colors space-y-3"
-    >
+    <div className="relative block bg-gray-900 rounded-xl p-4 hover:bg-gray-800 transition-colors space-y-3">
+      {/* Whole-card link. Sits under the fighter links (relative z-10), which cannot be nested inside an <a>. */}
+      <Link
+        href={`/markets/${market.market_id}`}
+        className="absolute inset-0 rounded-xl"
+        aria-label={`${market.fighter_a} vs ${market.fighter_b}`}
+      />
+
       {/* Fighters */}
       <div className="flex items-center justify-between gap-2 min-w-0">
-        <span className="font-bold text-white text-sm truncate">{market.fighter_a}</span>
+        <Link
+          href={`/fighters/${encodeURIComponent(market.fighter_a)}`}
+          className="relative z-10 font-bold text-white text-sm truncate hover:underline"
+        >
+          {market.fighter_a}
+        </Link>
         <span className="text-gray-500 text-xs shrink-0">vs</span>
-        <span className="font-bold text-white text-sm truncate text-right">{market.fighter_b}</span>
+        <Link
+          href={`/fighters/${encodeURIComponent(market.fighter_b)}`}
+          className="relative z-10 font-bold text-white text-sm truncate text-right hover:underline"
+        >
+          {market.fighter_b}
+        </Link>
       </div>
 
       {/* Badges */}
@@ -71,6 +85,6 @@ export function MarketCard({ market, isNew = false }: MarketCardProps): JSX.Elem
           <span className="text-right">🥊 {betCount} bets</span>
         </div>
       </div>
-    </Link>
+    </div>
   );
 }
