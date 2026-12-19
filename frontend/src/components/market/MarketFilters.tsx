@@ -96,14 +96,19 @@ export function MarketFilters({ onChange }: Readonly<MarketFiltersProps>): JSX.E
   const setParam = useCallback(
     (updates: Record<string, string | null>) => {
       const params = new URLSearchParams(searchParams?.toString() ?? '');
+      let changed = false;
       for (const [key, value] of Object.entries(updates)) {
-        if (value === null || value === '') {
+        const next = value === null || value === '' ? null : value;
+        if (params.get(key) === next) continue;
+        changed = true;
+        if (next === null) {
           params.delete(key);
         } else {
-          params.set(key, value);
+          params.set(key, next);
         }
       }
-      params.delete('page');
+      // Only reset pagination when a filter value actually changed
+      if (changed) params.delete('page');
       router.replace(`?${params.toString()}`);
     },
     [router, searchParams]
