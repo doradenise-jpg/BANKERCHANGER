@@ -116,12 +116,47 @@ export async function getMarket(
   try {
     const { market_id } = req.params;
     const market = await MarketService.getMarketById(market_id);
-    res.status(200).json(market);
+    const userId = (req as unknown as Record<string, unknown>).userId;
+    const is_favorited =
+      typeof userId === 'string'
+        ? await MarketService.isMarketFavorited(userId, market_id)
+        : false;
+    res.status(200).json({ ...market, is_favorited });
   } catch (err) {
     if (err instanceof AppError && err.statusCode === 404) {
       res.status(404).json({ error: 'Market not found' });
       return;
     }
+    next(err);
+  }
+}
+
+export async function favoriteMarket(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const { market_id } = req.params;
+    const userId = (req as unknown as Record<string, unknown>).userId as string;
+    await MarketService.favoriteMarket(userId, market_id);
+    res.status(200).json({ market_id, is_favorited: true });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function unfavoriteMarket(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const { market_id } = req.params;
+    const userId = (req as unknown as Record<string, unknown>).userId as string;
+    await MarketService.unfavoriteMarket(userId, market_id);
+    res.status(200).json({ market_id, is_favorited: false });
+  } catch (err) {
     next(err);
   }
 }

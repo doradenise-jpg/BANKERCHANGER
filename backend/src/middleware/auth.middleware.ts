@@ -41,3 +41,11 @@ export async function requireAuth(req: Request, _res: Response, next: NextFuncti
     next(err instanceof AppError ? err : new AppError(401, 'Invalid or expired token'));
   }
 }
+
+export async function optionalAuth(req: Request, _res: Response, next: NextFunction): Promise<void> {
+  if (!req.headers.authorization) {
+    next();
+    return;
+  }
+  await requireAuth(req, _res, next);
+}

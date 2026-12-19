@@ -487,6 +487,51 @@ export async function getMarketById(market_id: string): Promise<MarketWithOdds> 
   return result;
 }
 
+export async function isMarketFavorited(user_id: string, market_id: string): Promise<boolean> {
+  const { rows } = await marketQuery(
+    `SELECT EXISTS (
+       SELECT 1
+       FROM user_market_favorites
+       WHERE user_id = $1 AND market_id = $2
+     ) AS is_favorited`,
+    [user_id, market_id],
+  );
+  return rows[0].is_favorited;
+}
+
+export async function favoriteMarket(user_id: string, market_id: string): Promise<void> {
+  const { rows } = await marketQuery(
+    `INSERT INTO user_market_favorites (user_id, market_id)
+     SELECT $1, m.market_id
+     FROM markets m
+     WHERE m.market_id = $2
+     ON CONFLICT (user_id, market_id) DO NOTHING
+     RETURNING market_id`,
+    [user_id, market_id],
+  );
+  if (rows.length > 0) return;
+
+  const marketExists = await marketQuery('SELECT 1 FROM markets WHERE market_id = $1', [market_id]);
+  if (marketExists.rows.length === 0) {
+    throw AppError.notFound(`Market not found: ${market_id}`);
+  }
+}
+
+export async function unfavoriteMarket(user_id: string, market_id: string): Promise<void> {
+  const { rows } = await marketQuery(
+    `DELETE FROM user_market_favorites
+     WHERE user_id = $1 AND market_id = $2
+     RETURNING market_id`,
+    [user_id, market_id],
+  );
+  if (rows.length > 0) return;
+
+  const marketExists = await marketQuery('SELECT 1 FROM markets WHERE market_id = $1', [market_id]);
+  if (marketExists.rows.length === 0) {
+    throw AppError.notFound(`Market not found: ${market_id}`);
+  }
+}
+
 /**
  * Returns live odds for a market.
  *

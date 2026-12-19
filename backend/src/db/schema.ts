@@ -11,6 +11,7 @@ import {
   date,
   uniqueIndex,
   index,
+  primaryKey,
 } from 'drizzle-orm/pg-core';
 
 export const markets = pgTable(
@@ -213,6 +214,19 @@ export const user_notification_settings = pgTable('user_notification_settings', 
   created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
+
+export const user_market_favorites = pgTable(
+  'user_market_favorites',
+  {
+    user_id: text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+    market_id: text('market_id').notNull().references(() => markets.market_id, { onDelete: 'cascade' }),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    pk: primaryKey({ columns: [table.user_id, table.market_id] }),
+    market_id_idx: index('user_market_favorites_market_id_idx').on(table.market_id),
+  }),
+);
 
 export const user_sessions = pgTable(
   'user_sessions',
