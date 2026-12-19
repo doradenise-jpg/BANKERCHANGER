@@ -2,7 +2,7 @@ import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import { randomUUID, createHash } from 'crypto';
 import { drizzle } from 'drizzle-orm/node-postgres';
-import { eq, and } from 'drizzle-orm';
+import { eq, and, isNull } from 'drizzle-orm';
 import * as schema from '../db/schema';
 import { encrypt, decrypt } from './crypto.service';
 import { generateSecret, generateQRCode, verifyToken } from './totp.service';
@@ -253,7 +253,7 @@ async function revokeRefreshToken(token: string): Promise<void> {
 
 export async function isEmailVerified(userId: string): Promise<boolean> {
   const user = await db.query.users.findFirst({
-    where: eq(users.id, userId),
+    where: and(eq(users.id, userId), isNull(users.deleted_at)),
   });
   return !!user?.email_verified;
 }
@@ -315,7 +315,7 @@ export async function login(
   password: string,
 ): Promise<{ accessToken: string; refreshToken: string } | { requires2FA: true; tempToken: string }> {
   const user = await db.query.users.findFirst({
-    where: eq(users.email, email),
+    where: and(eq(users.email, email), isNull(users.deleted_at)),
   });
   if (!user) throw new AppError(401, 'Invalid credentials');
 
@@ -366,7 +366,7 @@ export async function refreshAccessToken(refreshToken: string): Promise<{ access
   if (!active) throw new AppError(401, 'Refresh token has been revoked');
 
   const user = await db.query.users.findFirst({
-    where: eq(users.id, userId),
+    where: and(eq(users.id, userId), isNull(users.deleted_at)),
   });
   if (!user) throw new AppError(401, 'Invalid session');
 
@@ -419,7 +419,7 @@ export async function logout(refreshToken: string): Promise<void> {
  */
 export async function forgotPassword(email: string): Promise<void> {
   const user = await db.query.users.findFirst({
-    where: eq(users.email, email),
+    where: and(eq(users.email, email), isNull(users.deleted_at)),
   });
 
   // No user → do nothing but don't reveal that fact to the caller
@@ -459,7 +459,7 @@ export async function resetPassword(token: string, newPassword: string): Promise
 
   const userId = payload.sub as string;
   const user = await db.query.users.findFirst({
-    where: eq(users.id, userId),
+    where: and(eq(users.id, userId), isNull(users.deleted_at)),
   });
   if (!user) throw new AppError(400, 'Invalid or expired reset token');
 
@@ -504,7 +504,7 @@ export async function resetPassword(token: string, newPassword: string): Promise
     session_version: newVersion,
     password_version: newPasswordVersion,
     updated_at: new Date(),
-  }).where(eq(users.id, userId));
+  }).where(and(eq(users.id, userId), isNull(users.deleted_at)));
 
   // 7. Write tombstones to Redis so in-flight tokens are rejected immediately
   await blockOldSessions(userId, oldVersion);
@@ -520,7 +520,7 @@ export async function changePassword(
   newPassword: string,
 ): Promise<{ accessToken: string; refreshToken: string }> {
   const user = await db.query.users.findFirst({
-    where: eq(users.id, userId),
+    where: and(eq(users.id, userId), isNull(users.deleted_at)),
   });
   if (!user) throw new AppError(404, 'User not found');
 
@@ -538,7 +538,7 @@ export async function changePassword(
     session_version: newSessionVersion,
     password_version: newPasswordVersion,
     updated_at: new Date(),
-  }).where(eq(users.id, userId));
+  }).where(and(eq(users.id, userId), isNull(users.deleted_at)));
 
   await blockOldSessions(userId, oldSessionVersion);
   await blockOldPasswordVersions(userId, oldPasswordVersion);
@@ -559,7 +559,7 @@ export async function setup2FA(
   userId: string,
 ): Promise<{ qrCode: string; secret: string }> {
   const user = await db.query.users.findFirst({
-    where: eq(users.id, userId),
+    where: and(eq(users.id, userId), isNull(users.deleted_at)),
   });
   if (!user) throw new AppError(404, 'User not found');
   if (user.two_factor_enabled) throw new AppError(400, '2FA already enabled');
@@ -570,7 +570,7 @@ export async function setup2FA(
   await db.update(users).set({
     two_factor_secret: encryptedSecret,
     updated_at: new Date(),
-  }).where(eq(users.id, userId));
+  }).where(and(eq(users.id, userId), isNull(users.deleted_at)));
 
   const qrCode = await generateQRCode(otpauthUrl);
   return { qrCode, secret };
@@ -579,7 +579,7 @@ export async function setup2FA(
 /** Step 2: confirm OTP to activate 2FA */
 export async function enable2FA(userId: string, otp: string): Promise<void> {
   const user = await db.query.users.findFirst({
-    where: eq(users.id, userId),
+    where: and(eq(users.id, userId), isNull(users.deleted_at)),
   });
   if (!user) throw new AppError(404, 'User not found');
   if (user.two_factor_enabled) throw new AppError(400, '2FA already enabled');
@@ -591,13 +591,13 @@ export async function enable2FA(userId: string, otp: string): Promise<void> {
   await db.update(users).set({
     two_factor_enabled: true,
     updated_at: new Date(),
-  }).where(eq(users.id, userId));
+  }).where(and(eq(users.id, userId), isNull(users.deleted_at)));
 }
 
 /** Disable 2FA — requires current OTP */
 export async function disable2FA(userId: string, otp: string): Promise<void> {
   const user = await db.query.users.findFirst({
-    where: eq(users.id, userId),
+    where: and(eq(users.id, userId), isNull(users.deleted_at)),
   });
   if (!user) throw new AppError(404, 'User not found');
   if (!user.two_factor_enabled) throw new AppError(400, '2FA is not enabled');
@@ -609,7 +609,7 @@ export async function disable2FA(userId: string, otp: string): Promise<void> {
     two_factor_enabled: false,
     two_factor_secret: null,
     updated_at: new Date(),
-  }).where(eq(users.id, userId));
+  }).where(and(eq(users.id, userId), isNull(users.deleted_at)));
 }
 
 /** Second-step login: verify OTP from temp token, issue final JWT pair */
@@ -621,7 +621,7 @@ export async function verify2FA(
   const userId = payload.sub as string;
 
   const user = await db.query.users.findFirst({
-    where: eq(users.id, userId),
+    where: and(eq(users.id, userId), isNull(users.deleted_at)),
   });
   if (!user || !user.two_factor_enabled || !user.two_factor_secret) {
     throw new AppError(401, 'Invalid session');
