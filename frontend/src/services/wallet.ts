@@ -301,6 +301,56 @@ export async function submitBetWithStages(
   ], onStage);
 }
 
+export const MAX_BET_SLIP_LEGS = 10;
+
+export interface BetSlipLeg {
+  side: BetSide;
+  amount_xlm: number;
+}
+
+/** Enum variant names used by the market contract's BetSide type. */
+const CONTRACT_BET_SIDE_VARIANT: Record<BetSide, string> = {
+  fighter_a: 'FighterA',
+  fighter_b: 'FighterB',
+  draw: 'Draw',
+};
+
+/** Encodes one slip leg as the contract's BetOrder struct (map entries sorted by key). */
+function betOrderToScVal(leg: BetSlipLeg): xdr.ScVal {
+  const field = (key: string, val: xdr.ScVal) =>
+    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol(key), val });
+  return xdr.ScVal.scvMap([
+    field('amount', nativeToScVal(xlmToStroops(leg.amount_xlm), { type: 'i128' })),
+    // No per-leg slippage floor yet; the contract's tier slippage check still applies.
+    field('min_shares_out', nativeToScVal(0n, { type: 'i128' })),
+    field('side', xdr.ScVal.scvVec([xdr.ScVal.scvSymbol(CONTRACT_BET_SIDE_VARIANT[leg.side])])),
+  ]);
+}
+
+/**
+ * Places every leg of a bet slip in one Soroban invocation (`place_bets`), so the
+ * bettor signs once. The contract is all-or-nothing: if any leg fails, no bets are placed.
+ */
+export async function submitBetSlipWithStages(
+  market_contract_address: string,
+  legs: BetSlipLeg[],
+  onStage: TxStageCallback,
+): Promise<string> {
+  const bettor = getConnectedAddress();
+  if (!bettor) throw new Error('WalletNotConnected');
+  if (legs.length === 0 || legs.length > MAX_BET_SLIP_LEGS) {
+    throw new Error(`Bet slip must contain 1 to ${MAX_BET_SLIP_LEGS} bets`);
+  }
+  const token = process.env.NEXT_PUBLIC_XLM_TOKEN_ADDRESS;
+  if (!token) throw new Error('NEXT_PUBLIC_XLM_TOKEN_ADDRESS not set');
+
+  return buildAndSubmitWithStages(market_contract_address, 'place_bets', [
+    new Address(bettor).toScVal(),
+    xdr.ScVal.scvVec(legs.map(betOrderToScVal)),
+    new Address(token).toScVal(),
+  ], onStage);
+}
+
 export async function submitClaim(market_contract_address: string): Promise<string> {
   const bettor = getConnectedAddress();
   if (!bettor) throw new Error('WalletNotConnected');

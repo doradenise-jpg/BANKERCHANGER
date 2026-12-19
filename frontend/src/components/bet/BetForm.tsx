@@ -4,6 +4,8 @@ import { useState, useMemo } from 'react';
 import type { BetSide, Market } from '../../types';
 import { usePlaceBet } from '../../hooks/usePlaceBet';
 import { useWallet } from '../../hooks/useWallet';
+import { MAX_BET_SLIP_LEGS } from '../../services/wallet';
+import type { BetSlipLeg } from '../../services/wallet';
 import { ConnectPrompt } from '../ui/ConnectPrompt';
 import { TxStatusToast } from '../ui/TxStatusToast';
 import { useAppStore } from '../../store';
@@ -46,13 +48,14 @@ function calcPayout(market: Market, side: BetSide, amountXlm: number): number | 
  */
 export function BetForm({ market }: BetFormProps): JSX.Element {
   const { isConnected } = useWallet();
-  const { placeBet, txStatus } = usePlaceBet();
+  const { placeBet, placeBetSlip, txStatus } = usePlaceBet();
   const setTxStatus = useAppStore((s) => s.setTxStatus);
 
   const [side, setSide] = useState<BetSide | null>(null);
   const [amount, setAmount] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [touched, setTouched] = useState(false);
+  const [slip, setSlip] = useState<BetSlipLeg[]>([]);
 
   const amountNum = parseFloat(amount);
   const isAmountValid = !isNaN(amountNum) && amountNum > 0 && amountNum >= 1;
@@ -72,6 +75,8 @@ export function BetForm({ market }: BetFormProps): JSX.Element {
   }, [side, amountNum, market]);
 
   const canSubmit = isConnected && !!side && isAmountValid && !isSubmitting && market.status === 'open';
+  const canAddToSlip = canSubmit && slip.length < MAX_BET_SLIP_LEGS;
+  const slipTotal = slip.reduce((sum, leg) => sum + leg.amount_xlm, 0);
 
   const handleSubmit = async () => {
     if (!canSubmit) return;
@@ -82,6 +87,31 @@ export function BetForm({ market }: BetFormProps): JSX.Element {
       setAmount('');
     } catch {
       // Error is handled by usePlaceBet and displayed in TxStatusToast
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleAddToSlip = () => {
+    if (!side || !canAddToSlip) return;
+    setSlip((prev) => [...prev, { side, amount_xlm: amountNum }]);
+    setSide(null);
+    setAmount('');
+    setTouched(false);
+  };
+
+  const handleRemoveFromSlip = (index: number) => {
+    setSlip((prev) => prev.filter((_, i) => i !== index));
+  };
+
+  const handlePlaceSlip = async () => {
+    if (slip.length === 0 || isSubmitting) return;
+    setIsSubmitting(true);
+    try {
+      await placeBetSlip(market.market_id, slip);
+      setSlip([]);
+    } catch {
+      // Error is handled by usePlaceBetSlip and displayed in TxStatusToast; the slip is kept for retry
     } finally {
       setIsSubmitting(false);
     }
@@ -185,6 +215,60 @@ export function BetForm({ market }: BetFormProps): JSX.Element {
       >
         {isSubmitting ? 'Placing Bet…' : 'Place Bet'}
       </button>
+
+      {/* Add to bet slip */}
+      <button
+        type="button"
+        disabled={!canAddToSlip}
+        onClick={handleAddToSlip}
+        className="w-full min-h-[44px] rounded-lg bg-gray-800 hover:bg-gray-700 font-semibold text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 focus-visible:ring-offset-2 focus-visible:ring-offset-gray-900"
+      >
+        Add to slip
+      </button>
+
+      {/* Bet slip: all legs are signed and placed in one transaction */}
+      {slip.length > 0 && (
+        <div className="bg-gray-800 rounded-lg px-4 py-3 space-y-2 text-sm" aria-label="Bet slip">
+          <p className="font-semibold">
+            Bet slip ({slip.length}/{MAX_BET_SLIP_LEGS})
+          </p>
+          <ul className="space-y-1">
+            {slip.map((leg, index) => {
+              const label = SIDES.find((s) => s.value === leg.side)?.label(market.fighter_a, market.fighter_b);
+              return (
+                <li key={`${leg.side}-${index}`} className="flex justify-between items-center gap-2">
+                  <span className="truncate">{label}</span>
+                  <span className="flex items-center gap-3 shrink-0">
+                    <span>{leg.amount_xlm.toFixed(2)} XLM</span>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveFromSlip(index)}
+                      disabled={isSubmitting}
+                      aria-label={`Remove bet ${index + 1} from slip`}
+                      className="text-xs text-gray-400 hover:text-white disabled:opacity-50"
+                    >
+                      Remove
+                    </button>
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+          <div className="flex justify-between font-semibold border-t border-gray-700 pt-2">
+            <span>Total stake</span>
+            <span>{slipTotal.toFixed(2)} XLM</span>
+          </div>
+          <button
+            type="button"
+            disabled={isSubmitting || slip.length === 0 || !isConnected}
+            onClick={handlePlaceSlip}
+            aria-busy={isSubmitting}
+            className="w-full min-h-[44px] rounded-lg bg-amber-500 hover:bg-amber-400 font-semibold text-black disabled:opacity-40 disabled:cursor-not-allowed transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 focus-visible:ring-offset-2 focus-visible:ring-offset-gray-900"
+          >
+            {isSubmitting ? 'Placing Bets…' : `Place ${slip.length} ${slip.length === 1 ? 'bet' : 'bets'}`}
+          </button>
+        </div>
+      )}
 
       {/* Transaction status toast */}
       <TxStatusToast

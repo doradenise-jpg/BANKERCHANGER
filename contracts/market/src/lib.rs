@@ -92,6 +92,18 @@ pub trait TreasuryInterface {
     fn deposit(env: Env, fee_amount: i128) -> Result<(), ContractError>;
 }
 
+/// One leg of a bet slip submitted through `place_bets`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BetOrder {
+    pub side: BetSide,
+    pub amount: i128,
+    pub min_shares_out: i128,
+}
+
+/// Upper bound on legs per slip so one invocation stays within Soroban resource limits.
+const MAX_BETS_PER_SLIP: u32 = 10;
+
 /// Public read-only view of a market.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -714,6 +726,45 @@ impl Market {
         }
 
         Ok(bet)
+    }
+
+    // =========================================================================
+    // PLACE BETS (BET SLIP) — fund-moving
+    // =========================================================================
+    /// Places several bets for one bettor in a single invocation, so the bettor
+    /// signs once for the whole slip.
+    ///
+    /// Each leg runs the full `place_bet` checks and state updates in order.
+    /// Soroban reverts the whole invocation if any leg returns an error, so the
+    /// slip is all-or-nothing.
+    ///
+    /// # Errors
+    /// - `InvalidAmount`: slip is empty or has more than `MAX_BETS_PER_SLIP` legs
+    /// - Any error returned by `place_bet` for a leg
+    pub fn place_bets(
+        env: Env,
+        bettor: Address,
+        orders: Vec<BetOrder>,
+        token: Address,
+    ) -> Result<Vec<BetRecord>, ContractError> {
+        bettor.require_auth();
+        if orders.is_empty() || orders.len() > MAX_BETS_PER_SLIP {
+            return Err(ContractError::InvalidAmount);
+        }
+
+        let mut records = Vec::new(&env);
+        for order in orders.iter() {
+            let record = Self::place_bet(
+                env.clone(),
+                bettor.clone(),
+                order.side,
+                order.amount,
+                token.clone(),
+                order.min_shares_out,
+            )?;
+            records.push_back(record);
+        }
+        Ok(records)
     }
 
     // =========================================================================

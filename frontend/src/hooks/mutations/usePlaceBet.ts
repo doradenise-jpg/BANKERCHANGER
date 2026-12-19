@@ -9,13 +9,15 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type { InfiniteData } from '@tanstack/react-query';
 import type { Bet, BetSide, Portfolio, TxStatus } from '../../types';
 import type { BetsPage } from '../../services/api';
-import { submitBetWithStages } from '../../services/wallet';
+import { submitBetWithStages, submitBetSlipWithStages } from '../../services/wallet';
+import type { BetSlipLeg } from '../../services/wallet';
 import { useAppStore } from '../../store';
 import { useToast } from '../../components/ui/ToastProvider';
 import { useWallet } from '../useWallet';
 
 export interface UsePlaceBetResult {
   placeBet: (market_id: string, side: BetSide, amount_xlm: number) => Promise<void>;
+  placeBetSlip: (market_id: string, legs: BetSlipLeg[]) => Promise<void>;
   txStatus: TxStatus;
   txHash: string | null;
   error: string | null;
@@ -179,6 +181,36 @@ export function usePlaceBet(): UsePlaceBetResult {
     [mutation],
   );
 
+  /**
+   * Places a whole bet slip with a single wallet signature.
+   * Does not optimistically update the portfolio; queries are invalidated on success.
+   * Rejects on failure so the caller can keep the slip for a retry.
+   */
+  const placeBetSlip = useCallback(
+    async (market_id: string, legs: BetSlipLeg[]) => {
+      setError(null);
+      setTxStatus({ hash: null, status: 'signing', error: null });
+      try {
+        const hash = await submitBetSlipWithStages(market_id, legs, (stage) => {
+          setTxStatus({ hash: null, status: stage, error: null });
+        });
+        setTxStatus({ hash, status: 'success', error: null });
+        setAppTxStatus({ hash, status: 'success', error: null });
+        queryClient.invalidateQueries({ queryKey: ['portfolio', address] });
+        queryClient.invalidateQueries({ queryKey: ['bets', address] });
+        queryClient.invalidateQueries({ queryKey: ['market', market_id] });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Transaction failed';
+        setError(msg);
+        setTxStatus({ hash: null, status: 'error', error: msg });
+        setAppTxStatus({ hash: null, status: 'error', error: msg });
+        toast.error(`Bet slip failed: ${msg}. No bets were placed.`);
+        throw err;
+      }
+    },
+    [address, queryClient, setAppTxStatus, toast],
+  );
+
   const reset = useCallback(() => {
     setTxStatus({ hash: null, status: 'idle', error: null });
     setError(null);
@@ -188,6 +220,7 @@ export function usePlaceBet(): UsePlaceBetResult {
 
   return {
     placeBet,
+    placeBetSlip,
     txStatus,
     txHash: txStatus.hash,
     error,
