@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS bets (
 -- Indexes for bets table
 CREATE INDEX IF NOT EXISTS bets_market_id_idx ON bets(market_id);
 CREATE INDEX IF NOT EXISTS bets_bettor_address_idx ON bets(bettor_address);
+CREATE INDEX IF NOT EXISTS bets_bettor_placed_id_idx ON bets(bettor_address, placed_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS bets_market_id_claimed_idx ON bets(market_id, claimed);
 CREATE UNIQUE INDEX IF NOT EXISTS bets_tx_hash_idx ON bets(tx_hash);
 
