@@ -72,7 +72,7 @@ export function usePlaceBet(): UsePlaceBetResult {
       const previousBets = queryClient.getQueryData<InfiniteData<BetsPage>>(['bets', address]);
       const optimisticBet: Bet | null = address
         ? {
-            id: -Date.now(),
+            id: -Date.now(), // negative id marks the bet as pending (see isPendingBet)
             market_id,
             bettor_address: address,
             side,
