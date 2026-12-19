@@ -11,6 +11,7 @@ import type { Bet, BetSide, Portfolio, TxStatus } from '../../types';
 import type { BetsPage } from '../../services/api';
 import { submitBetWithStages } from '../../services/wallet';
 import { useAppStore } from '../../store';
+import { offerNotificationsAfterFirstBet } from '../../store/notificationPromptStore';
 import { useToast } from '../../components/ui/ToastProvider';
 import { useWallet } from '../useWallet';
 
@@ -158,6 +159,9 @@ export function usePlaceBet(): UsePlaceBetResult {
       queryClient.invalidateQueries({ queryKey: ['portfolio', address] });
       queryClient.invalidateQueries({ queryKey: ['bets', address] });
       queryClient.invalidateQueries({ queryKey: ['market', market_id] });
+
+      // Offer settlement notifications once, after the user's first confirmed bet
+      offerNotificationsAfterFirstBet();
     },
     onSettled: (_data, _error, _variables, context) => {
       if (context?.timeoutId) {

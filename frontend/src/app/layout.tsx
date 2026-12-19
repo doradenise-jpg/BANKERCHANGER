@@ -9,6 +9,7 @@ import Link from 'next/link';
 import { Header } from '../components/layout/Header';
 import { QueryProvider } from '../providers/QueryProvider';
 import { ToastProvider } from '../components/ui/ToastProvider';
+import { NotificationPermissionPrompt } from '../components/ui/NotificationPermissionPrompt';
 import './globals.css';
 
 const inter = Inter({ subsets: ['latin'], display: 'swap' });
@@ -49,6 +50,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }):
             <main id="main-content" tabIndex={-1}>
               {children}
             </main>
+            <NotificationPermissionPrompt />
             <footer className="border-t border-gray-200 dark:border-gray-800 bg-gray-50 dark:bg-gray-900">
               <div className="mx-auto max-w-7xl px-4 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-sm text-gray-700 dark:text-gray-300">
                 <p>&copy; {new Date().getFullYear()} BANKERCHANGER. All rights reserved.</p>
