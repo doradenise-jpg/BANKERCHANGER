@@ -223,6 +223,26 @@ if (require.main === module) {
       logger.warn({ err }, "Failed to emit leaderboard rank update");
     }
   });
+
+  // Graceful shutdown on SIGTERM (Docker stop) / SIGINT: stop accepting
+  // connections, drain in-flight requests for up to 10s, then close DB and
+  // Redis before exiting. A second signal falls through to the default action.
+  const SHUTDOWN_TIMEOUT_MS = 10_000;
+  const shutdown = (signal: string) => {
+    logger.info({ signal }, "Shutdown signal received, draining in-flight requests");
+    const forceExit = setTimeout(() => {
+      logger.warn({ timeout_ms: SHUTDOWN_TIMEOUT_MS }, "Drain timed out, forcing exit");
+      process.exit(1);
+    }, SHUTDOWN_TIMEOUT_MS);
+    server.close(async () => {
+      await Promise.allSettled([pool.end(), redis.quit()]);
+      clearTimeout(forceExit);
+      logger.info("Shutdown complete");
+      process.exit(0);
+    });
+  };
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
 }
 
 export default app;
