@@ -798,6 +798,31 @@ export async function getBetsByMarket(
   }
 }
 
+export interface OddsHistoryPoint {
+  placed_at: string;
+  /** Pool share per outcome in basis points (0–10000) at the time each bet was placed */
+  odds_a: number;
+  odds_b: number;
+  odds_draw: number;
+}
+
+/**
+ * Returns odds movement for a market as a chronological series, one point per
+ * bet that carries an odds snapshot. Derived from bets.odds_snapshot.
+ */
+export async function getOddsHistory(market_id: string): Promise<OddsHistoryPoint[]> {
+  const bets = await getBetsByMarket(market_id);
+  return bets
+    .filter((bet) => bet.odds_snapshot)
+    .reverse()
+    .map((bet) => ({
+      placed_at: new Date(bet.placed_at).toISOString(),
+      odds_a: Number(bet.odds_snapshot!.odds_a),
+      odds_b: Number(bet.odds_snapshot!.odds_b),
+      odds_draw: Number(bet.odds_snapshot!.odds_draw),
+    }));
+}
+
 /**
  * Returns aggregate statistics for a market.
  * Values are computed from the bets table, not from on-chain.

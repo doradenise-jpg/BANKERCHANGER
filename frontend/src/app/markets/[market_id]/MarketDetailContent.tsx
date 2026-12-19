@@ -8,6 +8,7 @@ import { CountdownTimer } from '../../../components/ui/CountdownTimer';
 import { FighterCard } from '../../../components/market/FighterCard';
 import { OddsDisplay } from '../../../components/market/OddsDisplay';
 import { MarketOddsBar } from '../../../components/market/MarketOddsBar';
+import { OddsHistoryChart } from '../../../components/market/OddsHistoryChart';
 import { BetForm } from '../../../components/bet/BetForm';
 import { BetList } from '../../../components/bet/BetList';
 import { stellarExplorerUrl } from '../../../services/wallet';
@@ -114,6 +115,9 @@ export default function MarketDetailContent({ market_id }: { market_id: string }
         fighter_b={market.fighter_b}
         size="lg"
       />
+
+      {/* Odds movement over time */}
+      <OddsHistoryChart marketId={market_id} fighterA={market.fighter_a} fighterB={market.fighter_b} />
 
       {/* Main content grid */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">

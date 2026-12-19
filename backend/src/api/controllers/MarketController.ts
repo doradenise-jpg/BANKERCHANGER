@@ -154,6 +154,22 @@ export async function getMarketBets(req: Request, res: Response, next: NextFunct
 }
 
 /**
+ * GET /api/markets/:market_id/odds-history
+ *
+ * Returns the chronological odds movement for a market, one point per bet.
+ * Responds 200 with an empty array when no bets carry an odds snapshot.
+ */
+export async function getOddsHistory(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { market_id } = req.params;
+    const history = await MarketService.getOddsHistory(market_id);
+    res.status(200).json(history);
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
  * GET /api/markets/:market_id/stats
  *
  * Returns market volume, live odds, top bettors, and betting distribution.

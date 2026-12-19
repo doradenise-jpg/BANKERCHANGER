@@ -352,3 +352,16 @@ export async function fetchOdds(
   return apiFetch<MarketOdds | OutcomeOdds>(`/api/markets/${market_id}/odds${qs}`);
 }
 
+export interface OddsHistoryPoint {
+  placed_at: string;
+  /** Pool share per outcome in basis points (0–10000) when the bet was placed */
+  odds_a: number;
+  odds_b: number;
+  odds_draw: number;
+}
+
+/** GET /api/markets/:market_id/odds-history — odds movement, one point per bet */
+export async function fetchOddsHistory(market_id: string): Promise<OddsHistoryPoint[]> {
+  return apiFetch<OddsHistoryPoint[]>(`/api/markets/${encodeURIComponent(market_id)}/odds-history`);
+}
+
