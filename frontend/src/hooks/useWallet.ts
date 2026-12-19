@@ -44,6 +44,9 @@ export function useWallet(): UseWalletResult {
   const disconnect = useCallback(() => {
     disconnectWallet();
     sessionStorage.removeItem(STORAGE_KEY);
+    // Drop any client-held bearer token (read by api/client.ts). Server-side
+    // revocation needs a refresh token, which this client never receives.
+    localStorage.removeItem('token');
     clearWallet();
     useAppStore.setState({ isConnecting: false });
     queryClient.resetQueries();
