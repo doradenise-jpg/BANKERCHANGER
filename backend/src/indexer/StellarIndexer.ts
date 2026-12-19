@@ -437,6 +437,9 @@ function buildEventPayload(
 // Ledger processing
 // ---------------------------------------------------------------------------
 
+const BLOCKCHAIN_EVENT_INSERT_BATCH_SIZE = 500;
+const BLOCKCHAIN_EVENT_INSERT_COLUMNS = 6;
+
 export async function processLedger(ledger_sequence: number): Promise<void> {
   const request: rpc.Api.GetEventsRequest = {
     startLedger: ledger_sequence,
@@ -455,13 +458,13 @@ export async function processLedger(ledger_sequence: number): Promise<void> {
     return;
   }
 
-  for (const event of response.events) {
+  const rawEvents: RawStellarEvent[] = response.events.map((event) => {
     const contractId = typeof event.contractId === 'string' ? event.contractId : event.contractId?.toString() || '';
     const eventType = (event.topic[0] as any)?.sym()?.toString() || 'unknown';
     const payload = buildEventPayload(eventType, event.topic, event.value);
     const data = JSON.stringify(payload);
 
-    const rawEvent: RawStellarEvent = {
+    return {
       contract_address: contractId,
       event_type: eventType,
       topics: event.topic.map((t: any) => scvToString(t)),
@@ -470,26 +473,47 @@ export async function processLedger(ledger_sequence: number): Promise<void> {
       ledger_close_time: event.ledgerClosedAt,
       tx_hash: event.txHash
     };
+  });
 
-    await pool.query(
-      `INSERT INTO blockchain_events
-         (contract_address, event_type, payload, ledger_sequence, ledger_close_time, tx_hash)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       ON CONFLICT (tx_hash) DO UPDATE
-         SET contract_address  = EXCLUDED.contract_address,
-             event_type        = EXCLUDED.event_type,
-             payload           = EXCLUDED.payload,
-             ledger_close_time = EXCLUDED.ledger_close_time`,
-      [
+  // ON CONFLICT cannot touch the same tx_hash twice in one statement, so keep only the
+  // last event per tx_hash. That is the row the per-event loop would have left behind.
+  const latestByTxHash = new Map<string, RawStellarEvent>();
+  for (const rawEvent of rawEvents) {
+    latestByTxHash.set(rawEvent.tx_hash, rawEvent);
+  }
+  const rows = [...latestByTxHash.values()];
+
+  for (let offset = 0; offset < rows.length; offset += BLOCKCHAIN_EVENT_INSERT_BATCH_SIZE) {
+    const chunk = rows.slice(offset, offset + BLOCKCHAIN_EVENT_INSERT_BATCH_SIZE);
+    const params: unknown[] = [];
+    const placeholders = chunk.map((rawEvent, row) => {
+      params.push(
         rawEvent.contract_address,
         rawEvent.event_type,
         rawEvent.data,
         rawEvent.ledger_sequence,
         rawEvent.ledger_close_time,
         rawEvent.tx_hash
-      ]
-    );
+      );
+      const base = row * BLOCKCHAIN_EVENT_INSERT_COLUMNS;
+      const refs = Array.from({ length: BLOCKCHAIN_EVENT_INSERT_COLUMNS }, (_, col) => `$${base + col + 1}`);
+      return `(${refs.join(', ')})`;
+    });
 
+    await pool.query(
+      `INSERT INTO blockchain_events
+         (contract_address, event_type, payload, ledger_sequence, ledger_close_time, tx_hash)
+       VALUES ${placeholders.join(', ')}
+       ON CONFLICT (tx_hash) DO UPDATE
+         SET contract_address  = EXCLUDED.contract_address,
+             event_type        = EXCLUDED.event_type,
+             payload           = EXCLUDED.payload,
+             ledger_close_time = EXCLUDED.ledger_close_time`,
+      params
+    );
+  }
+
+  for (const rawEvent of rawEvents) {
     await processEvent(rawEvent);
   }
 }
