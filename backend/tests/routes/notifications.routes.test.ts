@@ -38,4 +38,25 @@ describe('notification settings persistence', () => {
     expect(pool.query).toHaveBeenLastCalledWith(expect.stringContaining('ON CONFLICT (user_id)'), [userId, true, false, expect.any(String)]);
     expect(redis.del).toHaveBeenCalledWith(expect.stringContaining(userId));
   });
+
+  it('marks all unread notifications as read for the supplied address', async () => {
+    (pool.query as jest.Mock).mockResolvedValue({ rowCount: 3 });
+    const address = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
+
+    const response = await request(app).post('/notifications/mark-all-read').send({ address });
+
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ success: true, updatedCount: 3 });
+    expect(pool.query).toHaveBeenCalledWith(
+      expect.stringContaining('WHERE user_address = $1 AND read = FALSE'),
+      [address],
+    );
+  });
+
+  it('rejects mark-all-read requests without an address', async () => {
+    const response = await request(app).post('/notifications/mark-all-read').send({});
+
+    expect(response.status).toBe(422);
+    expect(pool.query).not.toHaveBeenCalled();
+  });
 });

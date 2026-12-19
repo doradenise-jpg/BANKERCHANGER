@@ -1,9 +1,12 @@
 import { Router, Request, Response, NextFunction } from 'express';
+import { StrKey } from '@stellar/stellar-sdk';
+import { z } from 'zod';
 import { validate } from '../middleware/validation.middleware';
 import { requireAuth } from '../middleware/auth.middleware';
 import { AppError } from '../utils/AppError';
 import { pool } from '../config/db';
 import { redis } from '../config/redis';
+import { engagementService } from '../services/engagement.service';
 import {
   getNotificationSettingsParam,
   updateNotificationSettingsBody,
@@ -11,6 +14,11 @@ import {
 } from '../schemas/endpointGroups.schemas';
 
 const router = Router();
+const markAllReadBody = z.object({
+  address: z.string().refine((value) => StrKey.isValidEd25519PublicKey(value), {
+    message: 'Invalid Stellar address format',
+  }),
+});
 
 /**
  * @swagger
@@ -21,6 +29,45 @@ const router = Router();
 
 const SETTINGS_CACHE_TTL_SECONDS = 60 * 60;
 const settingsCacheKey = (userId: string) => `notifications:settings:${userId}`;
+
+/**
+ * @swagger
+ * /api/notifications/mark-all-read:
+ *   post:
+ *     summary: Mark all notifications as read for an address
+ *     description: Marks every unread in-app notification belonging to the supplied Stellar address as read.
+ *     tags: [Notifications]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [address]
+ *             properties:
+ *               address:
+ *                 type: string
+ *             example:
+ *               address: GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
+ *     responses:
+ *       200:
+ *         description: Notifications marked as read
+ *       422:
+ *         description: Validation error
+ */
+router.post(
+  '/mark-all-read',
+  validate(markAllReadBody, 'body'),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const { address } = req.body as z.infer<typeof markAllReadBody>;
+      const updatedCount = await engagementService.markAllNotificationsRead(address);
+      res.json({ success: true, updatedCount });
+    } catch (err) {
+      next(err);
+    }
+  },
+);
 
 async function getSettings(userId: string): Promise<Record<string, unknown>> {
   try {

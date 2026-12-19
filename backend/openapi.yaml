@@ -4372,6 +4372,30 @@ paths:
           description: Cannot modify another user's settings
         "422":
           description: Validation error
+  /api/notifications/mark-all-read:
+    post:
+      summary: Mark all notifications as read for an address
+      description: Marks every unread in-app notification belonging to the supplied Stellar address as read.
+      tags:
+        - Notifications
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - address
+              properties:
+                address:
+                  type: string
+              example:
+                address: GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
+      responses:
+        "200":
+          description: Notifications marked as read
+        "422":
+          description: Validation error
   /api/v1/notifications/test:
     post:
       summary: Send a test notification
