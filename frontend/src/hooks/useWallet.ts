@@ -106,39 +106,32 @@ export function useWallet(): UseWalletResult {
     };
   }, [walletAddress, disconnect, setWallet]);
 
-  const connect = useCallback(async () => {
-    setError(null);
-    setIsConnecting(true);
-    useAppStore.setState({ isConnecting: true });
-    try {
-      const address = await connectWallet();
-      const balance = await getWalletBalance();
-      sessionStorage.setItem(STORAGE_KEY, address);
-      setWallet(address, balance);
-    } catch (e: any) {
-      setError(e?.message ?? 'Failed to connect wallet');
-    } finally {
-      setIsConnecting(false);
-      useAppStore.setState({ isConnecting: false });
-    }
-  }, [setIsConnecting, setWallet]);
+  const runConnect = useCallback(
+    async (connectFn: () => Promise<string>) => {
+      setError(null);
+      setIsConnecting(true);
+      useAppStore.setState({ isConnecting: true });
+      try {
+        const address = await connectFn();
+        const balance = await getWalletBalance();
+        sessionStorage.setItem(STORAGE_KEY, address);
+        setWallet(address, balance);
+      } catch (e: any) {
+        setError(e?.message ?? 'Failed to connect wallet');
+      } finally {
+        setIsConnecting(false);
+        useAppStore.setState({ isConnecting: false });
+      }
+    },
+    [setIsConnecting, setWallet],
+  );
 
-  const connectByType = useCallback(async (type: WalletType) => {
-    setError(null);
-    setIsConnecting(true);
-    useAppStore.setState({ isConnecting: true });
-    try {
-      const address = await connectWalletByType(type);
-      const balance = await getWalletBalance();
-      sessionStorage.setItem(STORAGE_KEY, address);
-      setWallet(address, balance);
-    } catch (e: any) {
-      setError(e?.message ?? 'Failed to connect wallet');
-    } finally {
-      setIsConnecting(false);
-      useAppStore.setState({ isConnecting: false });
-    }
-  }, [setIsConnecting, setWallet]);
+  const connect = useCallback(() => runConnect(connectWallet), [runConnect]);
+
+  const connectByType = useCallback(
+    (type: WalletType) => runConnect(() => connectWalletByType(type)),
+    [runConnect],
+  );
 
   return {
     address: walletAddress,

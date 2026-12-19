@@ -28,10 +28,12 @@ export const NETWORK_PASSPHRASE =
   NETWORK === 'mainnet' ? Networks.PUBLIC : Networks.TESTNET;
 
 const WALLET_STORAGE_KEY = 'bankerchanger_wallet_address';
+const WALLET_TYPE_STORAGE_KEY = 'bankerchanger_wallet_type';
 
 /**
- * This session-scoped key tracks the wallet provider's selected account.
- * The wallet store separately persists the app's public wallet state.
+ * These session-scoped keys track the wallet provider's selected account and
+ * which provider it came from. The wallet store separately persists the app's
+ * public wallet state.
  */
 
 // ─── Custom Errors ───────────────────────────────────────────────────────────
@@ -126,15 +128,7 @@ async function buildAndSubmitWithStages(
 
   // Phase 1: Signing
   onStage('signing');
-  let signedTxXdr: string;
-  try {
-    const result = await freighter.signTransaction(txXdr, {
-      networkPassphrase: NETWORK_PASSPHRASE,
-    });
-    signedTxXdr = result.signedTxXdr;
-  } catch (error) {
-    throw createWalletSignError(error);
-  }
+  const signedTxXdr = await signTransactionWithActiveWallet(txXdr);
 
   // Phase 2: Broadcasting
   onStage('broadcasting');
@@ -193,6 +187,96 @@ export function detectWallets(): { freighter: boolean; albedo: boolean } {
 export type WalletType = 'freighter' | 'albedo';
 
 /**
+ * Common interface each wallet provider implements. All connect and signing
+ * code goes through this, so provider-specific calls live in one place.
+ */
+export interface WalletAdapter {
+  readonly type: WalletType;
+  readonly displayName: string;
+  readonly installUrl: string;
+  isInstalled(): boolean;
+  /** Ask the user for access and return their public key. */
+  requestPublicKey(): Promise<string>;
+  /** Sign a transaction envelope XDR and return the signed XDR. */
+  signTransaction(txXdr: string, networkPassphrase: string): Promise<string>;
+}
+
+const freighterAdapter: WalletAdapter = {
+  type: 'freighter',
+  displayName: 'Freighter',
+  installUrl: 'https://freighter.app',
+  isInstalled: () => !!(window as any).freighter,
+  async requestPublicKey() {
+    const freighter = (window as any).freighter;
+    await freighter.requestAccess();
+    const { publicKey } = await freighter.getPublicKey();
+    return publicKey;
+  },
+  async signTransaction(txXdr, networkPassphrase) {
+    const result = await (window as any).freighter.signTransaction(txXdr, { networkPassphrase });
+    return result.signedTxXdr;
+  },
+};
+
+const albedoAdapter: WalletAdapter = {
+  type: 'albedo',
+  displayName: 'Albedo',
+  installUrl: 'https://albedo.link',
+  isInstalled: () => !!(window as any).albedo,
+  async requestPublicKey() {
+    const { pubkey } = await (window as any).albedo.publicKey({ token: 'bankerchanger' });
+    return pubkey;
+  },
+  async signTransaction(txXdr, networkPassphrase) {
+    const network = networkPassphrase === Networks.PUBLIC ? 'public' : 'testnet';
+    const result = await (window as any).albedo.tx({ xdr: txXdr, network, submit: false });
+    return result.signed_envelope_xdr;
+  },
+};
+
+const WALLET_ADAPTERS: Record<WalletType, WalletAdapter> = {
+  freighter: freighterAdapter,
+  albedo: albedoAdapter,
+};
+
+/** Order in which auto-detection prefers installed wallets. */
+const WALLET_DETECTION_ORDER: WalletType[] = ['freighter', 'albedo'];
+
+/** Returns the adapter for the provider the user connected with, defaulting to Freighter. */
+function getActiveWalletAdapter(): WalletAdapter {
+  const stored = typeof window === 'undefined' ? null : sessionStorage.getItem(WALLET_TYPE_STORAGE_KEY);
+  return (stored && WALLET_ADAPTERS[stored as WalletType]) || freighterAdapter;
+}
+
+/** Returns which wallet extensions are installed in the current browser. */
+export function detectWallets(): { freighter: boolean; albedo: boolean } {
+  if (typeof window === 'undefined') return { freighter: false, albedo: false };
+  return {
+    freighter: freighterAdapter.isInstalled(),
+    albedo: albedoAdapter.isInstalled(),
+  };
+}
+
+async function connectWithAdapter(adapter: WalletAdapter): Promise<string> {
+  if (!adapter.isInstalled()) {
+    throw new WalletNotInstalledError(
+      `${adapter.displayName} is not installed. Get it at ${adapter.installUrl}`,
+    );
+  }
+  let publicKey: string;
+  try {
+    publicKey = await adapter.requestPublicKey();
+  } catch (err) {
+    throw new WalletConnectionError(
+      err instanceof Error ? err.message : 'User rejected wallet connection',
+    );
+  }
+  sessionStorage.setItem(WALLET_STORAGE_KEY, publicKey);
+  sessionStorage.setItem(WALLET_TYPE_STORAGE_KEY, adapter.type);
+  return publicKey;
+}
+
+/**
  * Connect to a specific wallet extension by name.
  * Used by the wallet selection modal so each button connects to the
  * wallet the user explicitly chose (#360).
@@ -200,75 +284,47 @@ export type WalletType = 'freighter' | 'albedo';
 export async function connectWalletByType(type: WalletType): Promise<string> {
   if (typeof window === 'undefined') throw new Error('Browser only');
 
-  if (type === 'freighter') {
-    const freighter = (window as any).freighter;
-    if (!freighter) throw new WalletNotInstalledError('Freighter is not installed. Get it at https://freighter.app');
-    try {
-      await freighter.requestAccess();
-      const { publicKey } = await freighter.getPublicKey();
-      sessionStorage.setItem(WALLET_STORAGE_KEY, publicKey);
-      return publicKey;
-    } catch (err) {
-      throw new WalletConnectionError(err instanceof Error ? err.message : 'User rejected wallet connection');
-    }
-  }
-
-  if (type === 'albedo') {
-    const albedo = (window as any).albedo;
-    if (!albedo) throw new WalletNotInstalledError('Albedo is not installed. Get it at https://albedo.link');
-    try {
-      const { pubkey } = await albedo.publicKey({ token: 'boxmeout' });
-      sessionStorage.setItem(WALLET_STORAGE_KEY, pubkey);
-      return pubkey;
-    } catch (err) {
-      throw new WalletConnectionError(err instanceof Error ? err.message : 'User rejected wallet connection');
-    }
-  }
-
-  throw new WalletNotInstalledError();
+  const adapter = WALLET_ADAPTERS[type];
+  if (!adapter) throw new WalletNotInstalledError();
+  return connectWithAdapter(adapter);
 }
 
 export async function connectWallet(): Promise<string> {
   if (typeof window === 'undefined') throw new Error('Browser only');
-  
-  const freighter = (window as any).freighter;
-  const albedo = (window as any).albedo;
-  
-  // Try Freighter first if available
-  if (freighter) {
-    try {
-      await freighter.requestAccess();
-      const { publicKey } = await freighter.getPublicKey();
-      sessionStorage.setItem(WALLET_STORAGE_KEY, publicKey);
-      return publicKey;
-    } catch (err) {
-      throw new WalletConnectionError(
-        err instanceof Error ? err.message : 'User rejected wallet connection',
-      );
-    }
-  }
-  
-  // Try Albedo if Freighter is not available or connection failed
-  if (albedo) {
-    try {
-      const { pubkey } = await albedo.publicKey({ token: 'bankerchanger' });
-      sessionStorage.setItem(WALLET_STORAGE_KEY, pubkey);
-      return pubkey;
-    } catch (err) {
-      throw new WalletConnectionError(
-        err instanceof Error ? err.message : 'User rejected wallet connection',
-      );
-    }
-  }
-  
-  // Neither wallet is installed - throw with helpful message
-  throw new WalletNotInstalledError(
-    'No wallet extension found. Install Freighter at https://freighter.app or Albedo at https://albedo.link',
+
+  // Prefer the first installed wallet in detection order; Freighter wins if both exist
+  const adapter = WALLET_DETECTION_ORDER.map((type) => WALLET_ADAPTERS[type]).find((a) =>
+    a.isInstalled(),
   );
+  if (!adapter) {
+    throw new WalletNotInstalledError(
+      'No wallet extension found. Install Freighter at https://freighter.app or Albedo at https://albedo.link',
+    );
+  }
+  return connectWithAdapter(adapter);
 }
 
 export function disconnectWallet(): void {
   sessionStorage.removeItem(WALLET_STORAGE_KEY);
+  sessionStorage.removeItem(WALLET_TYPE_STORAGE_KEY);
+}
+
+/**
+ * Signs a transaction XDR with the wallet the user connected with.
+ * Maps user rejections to the app's cancellation/sign errors.
+ */
+export async function signTransactionWithActiveWallet(txXdr: string): Promise<string> {
+  const adapter = getActiveWalletAdapter();
+  if (!adapter.isInstalled()) {
+    throw new WalletNotInstalledError(
+      `${adapter.displayName} is not installed. Get it at ${adapter.installUrl}`,
+    );
+  }
+  try {
+    return await adapter.signTransaction(txXdr, NETWORK_PASSPHRASE);
+  } catch (error) {
+    throw createWalletSignError(error);
+  }
 }
 
 export function getConnectedAddress(): string | null {
@@ -345,17 +401,8 @@ export async function submitClaimWithStages(
   const preparedTx = await server.prepareTransaction(tx);
   const txXdr = preparedTx.toXDR();
 
-  const freighter = (window as any).freighter;
-  if (!freighter) throw new WalletNotInstalledError();
-
   onStage('signing');
-  let signedTxXdr: string;
-  try {
-    const result = await freighter.signTransaction(txXdr, { networkPassphrase: NETWORK_PASSPHRASE });
-    signedTxXdr = result.signedTxXdr;
-  } catch (error) {
-    throw createWalletSignError(error);
-  }
+  const signedTxXdr = await signTransactionWithActiveWallet(txXdr);
 
   onStage('broadcasting');
   const submitRes = await server.sendTransaction(
