@@ -79,7 +79,7 @@ services:
     volumes:
       - indexer_data:/app/data
     healthcheck:
-      test: ['CMD', 'wget', '--quiet', '--tries=1', '--spider', 'http://localhost:3002/health']
+      test: ['CMD', 'node', '-e', "require('http').get('http://localhost:3002/health', (r) => { process.exit(r.statusCode === 200 ? 0 : 1); }).on('error', () => process.exit(1));"]
       interval: 10s
       timeout: 5s
       retries: 5
