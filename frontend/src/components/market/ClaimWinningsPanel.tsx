@@ -27,7 +27,7 @@ function getMyBets(allBets: Bet[], walletAddress: string | null | undefined): Be
 
 export function ClaimWinningsPanel({ market, allBets }: ClaimWinningsPanelProps): JSX.Element {
   const { address } = useWallet();
-  const { claimWinnings, txStatus, isSubmitting, reset } = useClaimWinnings();
+  const { claimWinnings, txStatus, isSubmitting, hasClaimed, reset } = useClaimWinnings();
 
   const myBets = useMemo(() => getMyBets(allBets, address), [allBets, address]);
   // Prefer the latest bet from this wallet.
@@ -37,7 +37,8 @@ export function ClaimWinningsPanel({ market, allBets }: ClaimWinningsPanelProps)
       .sort((a, b) => new Date(b.placed_at).getTime() - new Date(a.placed_at).getTime())[0] ?? null;
 
   const marketResolved = market.status === 'resolved';
-  const alreadyClaimed = myBet?.claimed === true;
+  // `hasClaimed` is the local claim lock: the bet list may be stale right after a claim.
+  const alreadyClaimed = hasClaimed || myBet?.claimed === true;
   const myPayout = myBet?.payout != null ? Number(myBet.payout) : null;
   const bettorLost = myBet != null && (myBet.payout == null || myPayout === null || myPayout <= 0);
   const canClaim =
