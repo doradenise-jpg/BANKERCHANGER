@@ -29,7 +29,7 @@ export function FighterCard({
   isUserBet = false,
   isWinner = false,
 }: Readonly<FighterCardProps>): JSX.Element {
-  const oddsPercent = (odds / 100).toFixed(1);
+  const oddsPercent = Number.isFinite(odds) ? `${(odds / 100).toFixed(1)}%` : '—';
   const poolFormatted = poolXlm.toLocaleString(undefined, { maximumFractionDigits: 0 });
 
   return (
@@ -57,7 +57,7 @@ export function FighterCard({
 
       {/* Odds */}
       <div className="text-center">
-        <p className="text-2xl font-bold text-amber-400">{oddsPercent}%</p>
+        <p className="text-2xl font-bold text-amber-400">{oddsPercent}</p>
         <p className="text-xs text-gray-500 mt-0.5">implied odds</p>
       </div>
 
