@@ -15,6 +15,8 @@ export interface UsePortfolioResult {
   portfolio: Portfolio | null;
   bets: any[];
   performance: PortfolioPerformance;
+  /** Each open bet with its live multiplier, potential payout and unrealised P&L */
+  activePositions: ActivePosition[];
   isLoading: boolean;
   error: Error | null;
   claimTxStatus: TxStatus;
@@ -60,6 +62,55 @@ function betCostXlm(bet: PortfolioBet): number {
   return Number.isFinite(amountStroops) && amountStroops > 0 ? amountStroops / 10_000_000 : 0;
 }
 
+export interface BetPosition {
+  /** Stake in XLM */
+  costXlm: number;
+  /** Current payout per 1 XLM staked (live odds, or pool-derived fallback) */
+  multiplier: number;
+  /** Potential payout in XLM if the bet settled at current odds */
+  potentialPayoutXlm: number;
+  /** potentialPayoutXlm - costXlm */
+  unrealizedPnlXlm: number;
+}
+
+export interface ActivePosition {
+  bet: PortfolioBet;
+  position: BetPosition;
+}
+
+/** Values a single open bet at current odds. */
+export function calculateBetPosition(
+  bet: PortfolioBet,
+  market: Market | undefined,
+  liveMultipliers: Record<string, MarketMultipliers> = {},
+): BetPosition {
+  const cost = betCostXlm(bet);
+  const marketId = bet.market_id;
+  const liveMultiplier = marketId && bet.side ? liveMultipliers[marketId]?.[bet.side] : undefined;
+
+  let potentialPayoutXlm = cost;
+  if (Number.isFinite(liveMultiplier) && liveMultiplier! > 0) {
+    potentialPayoutXlm = cost * liveMultiplier!;
+  } else if (market) {
+    const poolA = Number(market.pool_a);
+    const poolB = Number(market.pool_b);
+    const poolDraw = Number(market.pool_draw);
+    const totalPool = Number(market.total_pool) || poolA + poolB + poolDraw;
+    const sidePool = bet.side === 'fighter_a' ? poolA : bet.side === 'fighter_b' ? poolB : poolDraw;
+    if ([poolA, poolB, poolDraw, totalPool, sidePool].every(Number.isFinite) && sidePool > 0 && totalPool > 0) {
+      const feeBps = market.fee_bps ?? 0;
+      potentialPayoutXlm = cost * (totalPool * (1 - feeBps / 10_000)) / sidePool;
+    }
+  }
+
+  return {
+    costXlm: cost,
+    multiplier: cost > 0 ? potentialPayoutXlm / cost : 0,
+    potentialPayoutXlm,
+    unrealizedPnlXlm: potentialPayoutXlm - cost,
+  };
+}
+
 export function calculatePortfolioPerformance(
   activeBets: PortfolioBet[],
   markets: Market[],
@@ -70,35 +121,13 @@ export function calculatePortfolioPerformance(
   let currentValueXlm = 0;
 
   for (const bet of activeBets) {
-    const cost = betCostXlm(bet);
-    totalInvestedXlm += cost;
-
-    const marketId = bet.market_id;
-    const market = marketId ? marketsById.get(marketId) : undefined;
-    const liveMultiplier = marketId && bet.side ? liveMultipliers[marketId]?.[bet.side] : undefined;
-    if (Number.isFinite(liveMultiplier) && liveMultiplier! > 0) {
-      currentValueXlm += cost * liveMultiplier!;
-      continue;
-    }
-
-    const pools = market;
-    if (!pools) {
-      currentValueXlm += cost;
-      continue;
-    }
-
-    const poolA = Number(pools.pool_a);
-    const poolB = Number(pools.pool_b);
-    const poolDraw = Number(pools.pool_draw);
-    const totalPool = Number(pools.total_pool) || poolA + poolB + poolDraw;
-    const sidePool = bet.side === 'fighter_a' ? poolA : bet.side === 'fighter_b' ? poolB : poolDraw;
-    if (![poolA, poolB, poolDraw, totalPool, sidePool].every(Number.isFinite) || sidePool <= 0 || totalPool <= 0) {
-      currentValueXlm += cost;
-      continue;
-    }
-
-    const feeBps = market?.fee_bps ?? 0;
-    currentValueXlm += cost * (totalPool * (1 - feeBps / 10_000)) / sidePool;
+    const position = calculateBetPosition(
+      bet,
+      bet.market_id ? marketsById.get(bet.market_id) : undefined,
+      liveMultipliers,
+    );
+    totalInvestedXlm += position.costXlm;
+    currentValueXlm += position.potentialPayoutXlm;
   }
 
   const unrealizedPnlXlm = currentValueXlm - totalInvestedXlm;
@@ -162,6 +191,17 @@ export function usePortfolio(markets: Market[] = []): UsePortfolioResult {
     () => calculatePortfolioPerformance(portfolio?.active_bets ?? [], markets, liveMultipliers),
     [portfolio?.active_bets, markets, liveMultipliers],
   );
+  const activePositions = useMemo(() => {
+    const marketsById = new Map(markets.map((market) => [market.market_id, market]));
+    return (portfolio?.active_bets ?? []).map((bet) => ({
+      bet,
+      position: calculateBetPosition(
+        bet,
+        bet.market_id ? marketsById.get(bet.market_id) : undefined,
+        liveMultipliers,
+      ),
+    }));
+  }, [portfolio?.active_bets, markets, liveMultipliers]);
 
   useEffect(() => {
     setLiveMultipliers({});
@@ -237,6 +277,7 @@ export function usePortfolio(markets: Market[] = []): UsePortfolioResult {
     portfolio,
     bets,
     performance,
+    activePositions,
     isLoading,
     error,
     claimTxStatus,

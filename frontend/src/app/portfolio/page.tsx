@@ -59,6 +59,7 @@ export default function PortfolioPage(): JSX.Element {
     portfolio,
     bets: paginatedBets,
     performance,
+    activePositions,
     isLoading,
     claimTxStatus,
     claimWinnings,
@@ -205,6 +206,55 @@ export default function PortfolioPage(): JSX.Element {
             <span className="ml-2 text-sm">({performance.unrealizedPnlPercent >= 0 ? '+' : ''}{performance.unrealizedPnlPercent.toFixed(1)}%)</span>
           </p>
         </div>
+      </section>
+
+      {/* My Positions: open bets at current odds */}
+      <section aria-label="My Positions" className="space-y-3">
+        <h2 className="text-white font-semibold">My Positions</h2>
+        {activePositions.length === 0 ? (
+          <p className="text-gray-500 text-sm text-center py-6">No open positions.</p>
+        ) : (
+          <div className="overflow-x-auto -mx-4 px-4">
+            <table className="min-w-full text-sm text-left text-gray-300">
+              <thead>
+                <tr className="text-xs text-gray-500 border-b border-gray-800">
+                  <th className="pb-2 pr-4 whitespace-nowrap">Market</th>
+                  <th className="pb-2 pr-4 whitespace-nowrap">My Bet</th>
+                  <th className="pb-2 pr-4 whitespace-nowrap">Stake</th>
+                  <th className="pb-2 pr-4 whitespace-nowrap">Current Odds</th>
+                  <th className="pb-2 pr-4 whitespace-nowrap">Potential Payout</th>
+                  <th className="pb-2 whitespace-nowrap">Unrealized P&amp;L</th>
+                </tr>
+              </thead>
+              <tbody>
+                {activePositions.map(({ bet, position }) => {
+                  const market = marketsMap[bet.market_id];
+                  const marketLabel = market
+                    ? `${market.fighter_a} vs ${market.fighter_b}`
+                    : bet.market_id.slice(0, 8) + '…';
+                  const sideLabel = bet.side === 'fighter_a'
+                    ? market?.fighter_a ?? 'Fighter A'
+                    : bet.side === 'fighter_b'
+                    ? market?.fighter_b ?? 'Fighter B'
+                    : 'Draw';
+                  const pnl = position.unrealizedPnlXlm;
+                  return (
+                    <tr key={bet.tx_hash} className="border-b border-gray-800/50">
+                      <td className="py-3 pr-4 text-xs whitespace-nowrap text-gray-300">{marketLabel}</td>
+                      <td className="py-3 pr-4 whitespace-nowrap">{sideLabel}</td>
+                      <td className="py-3 pr-4 whitespace-nowrap">{position.costXlm.toFixed(2)} XLM</td>
+                      <td className="py-3 pr-4 whitespace-nowrap text-gray-400">{position.multiplier.toFixed(2)}x</td>
+                      <td className="py-3 pr-4 whitespace-nowrap">{position.potentialPayoutXlm.toFixed(2)} XLM</td>
+                      <td className={`py-3 whitespace-nowrap font-medium ${pnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                        {pnl >= 0 ? '+' : ''}{pnl.toFixed(2)} XLM
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
 
       {/* Stats */}
