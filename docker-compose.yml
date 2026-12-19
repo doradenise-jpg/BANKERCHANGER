@@ -119,6 +119,7 @@ services:
 
 volumes:
   postgres_data:
+    name: bankerchanger_postgres_data
   indexer_data:
   backend_node_modules:
 
