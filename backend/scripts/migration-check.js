@@ -2,6 +2,16 @@ const fs = require('fs');
 const path = require('path');
 
 const MIGRATIONS_DIR = path.join(__dirname, '..', 'migrations');
+const MANIFEST_PATH = path.join(__dirname, '..', 'pgmigrations.json');
+
+// The node-pg-migrate manifest must point at the directory this script scans,
+// otherwise the checks below run against the wrong set of migrations
+const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
+const manifestDir = path.resolve(path.dirname(MANIFEST_PATH), manifest.dir);
+if (manifestDir !== MIGRATIONS_DIR) {
+  console.error(`❌ pgmigrations.json dir "${manifest.dir}" does not resolve to ${MIGRATIONS_DIR}`);
+  process.exitCode = 1;
+}
 
 // List of destructive operations to check for (case-insensitive, regexes)
 const DESTRUCTIVE_PATTERNS = [
