@@ -139,7 +139,10 @@ export async function processEventBatch(
       } catch (error: any) {
         const errorMsg = `Failed to process event at ledger ${currentLedger}: ${error.message}`;
         errors.push(errorMsg);
-        logger.error({ err: error, ledger: currentLedger, batchId }, errorMsg);
+        logger.error(
+          { err: error, ledger: currentLedger, contract: event?.contractId, event_type: event?.type, batchId },
+          errorMsg,
+        );
       }
       currentLedger++;
     }
@@ -198,7 +201,10 @@ export function parseEvent(event: any, ledgerSequence: number, batchId: number):
       batchId,
     };
   } catch (error) {
-    logger.warn({ err: error, batchId }, "Failed to parse event");
+    logger.warn(
+      { err: error, ledger: ledgerSequence, contract: event?.contractId, event_type: event?.type, batchId },
+      "Failed to parse event",
+    );
     return null;
   }
 }
@@ -266,8 +272,11 @@ export async function handleEvent(event: ProcessedEvent): Promise<void> {
     logger.warn(
       {
         eventType: event.eventType,
+        event_type: event.eventType,
         contractId: event.contractId,
+        contract: event.contractId,
         ledgerSequence: event.ledgerSequence,
+        ledger: event.ledgerSequence,
         batchId: event.batchId,
         metric: `indexer_unknown_event_types_total{type="${event.eventType}"}`,
         count: indexer_unknown_event_types_total[event.eventType],
@@ -294,8 +303,11 @@ export async function handleEvent(event: ProcessedEvent): Promise<void> {
     logger.warn(
       {
         eventType: event.eventType,
+        event_type: event.eventType,
         contractId: event.contractId,
+        contract: event.contractId,
         ledgerSequence: event.ledgerSequence,
+        ledger: event.ledgerSequence,
         batchId: event.batchId,
       },
       "Skipping event due to schema validation failure",
@@ -318,14 +330,29 @@ export async function handleEvent(event: ProcessedEvent): Promise<void> {
         lastError = err;
         if (!isTransientDbError(err)) {
           logger.error(
-            { err, eventType: event.eventType, contractId: event.contractId },
+            {
+              err,
+              eventType: event.eventType,
+              event_type: event.eventType,
+              contractId: event.contractId,
+              contract: event.contractId,
+              ledger: event.ledgerSequence,
+            },
             "Non-transient DB error; failing immediately without retry",
           );
           throw err;
         }
 
         logger.warn(
-          { attempt, maxRetries, err: err.message, eventType: event.eventType },
+          {
+            attempt,
+            maxRetries,
+            err: err.message,
+            eventType: event.eventType,
+            event_type: event.eventType,
+            contract: event.contractId,
+            ledger: event.ledgerSequence,
+          },
           "Transient DB error during event write; retrying",
         );
         if (attempt < maxRetries) {
@@ -341,7 +368,13 @@ export async function handleEvent(event: ProcessedEvent): Promise<void> {
       attempts: maxRetries,
     });
     logger.error(
-      { event, err: lastError },
+      {
+        event,
+        err: lastError,
+        event_type: event.eventType,
+        contract: event.contractId,
+        ledger: event.ledgerSequence,
+      },
       "Batch write exhausted transient retries; written to dead-letter log",
     );
     throw lastError;
@@ -430,7 +463,10 @@ export async function handleEvent(event: ProcessedEvent): Promise<void> {
       );
     }
   } catch (err) {
-    logger.debug({ err }, "Redis publish unavailable");
+    logger.debug(
+      { err, event_type: event.eventType, contract: event.contractId, ledger: event.ledgerSequence },
+      "Redis publish unavailable",
+    );
   }
 }
 

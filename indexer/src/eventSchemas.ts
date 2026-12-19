@@ -203,9 +203,12 @@ export function validateEventSchema(
     logger.error(
       {
         eventType,
+        event_type: eventType,
         contractId: contractAddress,
         contractAddress,
+        contract: contractAddress,
         ledgerSequence: context.ledgerSequence,
+        ledger: context.ledgerSequence,
         batchId: context.batchId,
         metric: `indexer_schema_validation_failures_total{event_type="${eventType}"}`,
         count: indexer_schema_validation_failures_total[eventType],
