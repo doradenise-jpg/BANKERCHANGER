@@ -3,7 +3,7 @@ import { pool } from '../config/db';
 import { computeWebhookSignature } from '../services/webhookDelivery.service';
 import { logger } from '../utils/logger';
 
-const RETRY_DELAYS_MS = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000, 6 * 60 * 60_000];
+const RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000];
 const DELIVERY_BATCH_SIZE = 25;
 const DELIVERY_TIMEOUT_MS = 10_000;
 
@@ -95,24 +95,45 @@ async function deliver(delivery: WebhookDelivery): Promise<void> {
   const retriesUsed = delivery.retry_count;
   const hasRetriesRemaining = retriesUsed < RETRY_DELAYS_MS.length;
   const delayMs = hasRetriesRemaining ? RETRY_DELAYS_MS[retriesUsed] : null;
-  const status = hasRetriesRemaining ? 'retrying' : 'failed';
 
-  await pool.query(
-    `UPDATE webhook_deliveries
-        SET status = $2,
-            attempt_count = attempt_count + 1,
-            retry_count = retry_count + CASE WHEN $2 = 'retrying' THEN 1 ELSE 0 END,
-            next_attempt_at = CASE
-              WHEN $2 = 'retrying' THEN NOW() + ($3::double precision * INTERVAL '1 millisecond')
-              ELSE next_attempt_at
-            END,
-            last_error_response_code = $4,
-            last_error = $5,
-            locked_at = NULL,
-            updated_at = NOW()
-      WHERE id = $1`,
-    [delivery.id, status, delayMs, responseCode, errorMessage]
-  );
+  if (hasRetriesRemaining) {
+    await pool.query(
+      `UPDATE webhook_deliveries
+          SET status = 'retrying',
+              attempt_count = attempt_count + 1,
+              retry_count = retry_count + 1,
+              next_attempt_at = NOW() + ($2::double precision * INTERVAL '1 millisecond'),
+              last_error_response_code = $3,
+              last_error = $4,
+              locked_at = NULL,
+              updated_at = NOW()
+        WHERE id = $1`,
+      [delivery.id, delayMs, responseCode, errorMessage]
+    );
+  } else {
+    await pool.query(
+      `WITH failed_delivery AS (
+         UPDATE webhook_deliveries
+            SET status = 'failed',
+                attempt_count = attempt_count + 1,
+                last_error_response_code = $2,
+                last_error = $3,
+                locked_at = NULL,
+                updated_at = NOW()
+          WHERE id = $1
+          RETURNING id, webhook_id, event_type, payload, attempt_count,
+                    last_error_response_code, last_error
+       )
+       INSERT INTO webhook_delivery_dead_letters
+         (delivery_id, webhook_id, event_type, payload, attempt_count,
+          last_error_response_code, last_error)
+       SELECT id, webhook_id, event_type, payload, attempt_count,
+              last_error_response_code, last_error
+         FROM failed_delivery
+      `,
+      [delivery.id, responseCode, errorMessage]
+    );
+  }
   logger.warn(
     {
       deliveryId: delivery.id,
@@ -121,7 +142,7 @@ async function deliver(delivery: WebhookDelivery): Promise<void> {
       retrying: hasRetriesRemaining,
       err: errorMessage,
     },
-    'Webhook delivery failed'
+    hasRetriesRemaining ? 'Webhook delivery failed; retry scheduled' : 'Webhook delivery dead-lettered'
   );
 }
 

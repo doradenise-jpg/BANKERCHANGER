@@ -208,3 +208,17 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
 );
 CREATE INDEX IF NOT EXISTS webhook_deliveries_webhook_id_idx ON webhook_deliveries (webhook_id);
 CREATE INDEX IF NOT EXISTS webhook_deliveries_status_idx ON webhook_deliveries (status);
+
+CREATE TABLE IF NOT EXISTS webhook_delivery_dead_letters (
+  id                         BIGSERIAL   PRIMARY KEY,
+  delivery_id                BIGINT      NOT NULL REFERENCES webhook_deliveries(id),
+  webhook_id                 TEXT        NOT NULL,
+  event_type                 TEXT        NOT NULL,
+  payload                    JSONB       NOT NULL,
+  attempt_count              INTEGER     NOT NULL,
+  last_error_response_code   INTEGER,
+  last_error                 TEXT        NOT NULL,
+  failed_at                  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS webhook_delivery_dead_letters_delivery_id_idx
+  ON webhook_delivery_dead_letters (delivery_id);

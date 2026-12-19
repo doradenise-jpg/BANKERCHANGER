@@ -2,6 +2,7 @@ import {
   pgTable,
   serial,
   bigserial,
+  bigint,
   text,
   numeric,
   boolean,
@@ -468,6 +469,26 @@ export const webhook_deliveries = pgTable(
       table.next_attempt_at,
     ),
     webhook_id_idx: index('webhook_deliveries_webhook_id_idx').on(table.webhook_id),
+  }),
+);
+
+export const webhook_delivery_dead_letters = pgTable(
+  'webhook_delivery_dead_letters',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    delivery_id: bigint('delivery_id', { mode: 'number' })
+      .notNull()
+      .references(() => webhook_deliveries.id),
+    webhook_id: text('webhook_id').notNull(),
+    event_type: text('event_type').notNull(),
+    payload: jsonb('payload').notNull(),
+    attempt_count: integer('attempt_count').notNull(),
+    last_error_response_code: integer('last_error_response_code'),
+    last_error: text('last_error').notNull(),
+    failed_at: timestamp('failed_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    delivery_id_idx: index('webhook_delivery_dead_letters_delivery_id_idx').on(table.delivery_id),
   }),
 );
 
