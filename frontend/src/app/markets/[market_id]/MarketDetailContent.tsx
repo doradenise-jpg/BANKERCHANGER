@@ -2,21 +2,33 @@
 
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
+import dynamic from 'next/dynamic';
 import { useMarket } from '../../../hooks/useMarket';
 import { MarketStatusBadge } from '../../../components/market/MarketStatusBadge';
 import { CountdownTimer } from '../../../components/ui/CountdownTimer';
 import { FighterCard } from '../../../components/market/FighterCard';
 import { OddsDisplay } from '../../../components/market/OddsDisplay';
-import { MarketOddsBar } from '../../../components/market/MarketOddsBar';
 import { BetForm } from '../../../components/bet/BetForm';
-import { BetList } from '../../../components/bet/BetList';
 import { stellarExplorerUrl } from '../../../services/wallet';
 import { fetchBetsByMarket } from '../../../services/api';
-import { ClaimWinningsPanel } from '../../../components/market/ClaimWinningsPanel';
 import { useToast } from '../../../components/ui/ToastProvider';
 import { MarketDetailSkeleton } from '../../../components/market/MarketDetailSkeleton';
 import type { Bet } from '../../../types';
 import { useWalletStore } from '../../../store/walletStore';
+
+// Lazy-load heavy, client-only visualisation/list components to cut initial JS
+const MarketOddsBar = dynamic(
+  () => import('../../../components/market/MarketOddsBar').then((m) => m.MarketOddsBar),
+  { ssr: false },
+);
+const BetList = dynamic(
+  () => import('../../../components/bet/BetList').then((m) => m.BetList),
+  { ssr: false },
+);
+const ClaimWinningsPanel = dynamic(
+  () => import('../../../components/market/ClaimWinningsPanel').then((m) => m.ClaimWinningsPanel),
+  { ssr: false },
+);
 
 export default function MarketDetailContent({ market_id }: { market_id: string }): JSX.Element {
   const { market, isLoading, error, isNotFound } = useMarket(market_id);
