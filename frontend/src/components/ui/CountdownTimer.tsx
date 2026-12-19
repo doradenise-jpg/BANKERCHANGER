@@ -14,6 +14,16 @@ interface CountdownTimerProps {
   label?: string;
 }
 
+/**
+ * Parses an ISO 8601 timestamp as UTC. Strings without a zone designator would
+ * otherwise be read as local time by `new Date()`, skewing the countdown.
+ */
+function parseUtcMs(iso: string): number {
+  const hasTime = iso.includes('T');
+  const hasZone = /(Z|[+-]\d{2}:?\d{2})$/i.test(iso);
+  return new Date(hasTime && !hasZone ? `${iso}Z` : iso).getTime();
+}
+
 function formatDDHHMMSS(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
   const dd = Math.floor(totalSec / 86400);
@@ -25,7 +35,7 @@ function formatDDHHMMSS(ms: number): string {
 }
 
 export function CountdownTimer({ targetDate, label }: CountdownTimerProps): JSX.Element {
-  const targetMs = new Date(targetDate).getTime();
+  const targetMs = parseUtcMs(targetDate);
   const [mounted, setMounted] = useState(false);
   const [remaining, setRemaining] = useState<number>(0);
 
