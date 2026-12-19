@@ -5,6 +5,7 @@
 // Contributors: implement every function marked TODO.
 // ============================================================
 
+import createClient from 'openapi-fetch';
 import type {
   Bet,
   Market,
@@ -19,6 +20,7 @@ import type {
   UserNotification,
   MyLeaderboardRank,
 } from '../types';
+import type { paths } from '../types/api';
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL;
 if (!API_BASE) {
@@ -26,6 +28,19 @@ if (!API_BASE) {
     'NEXT_PUBLIC_API_URL is not set. Copy frontend/.env.example to frontend/.env.local and set it, or configure it in your deployment environment.',
   );
 }
+
+// Typed client for endpoints declared in backend/openapi.yaml (types generated into ../types/api.ts).
+// The fetch override resolves the global fetch per call and passes a plain URL, so request
+// timeouts and retries in apiRequest still apply.
+const client = createClient<paths>({
+  baseUrl: API_BASE,
+  fetch: (request) =>
+    fetch(request.url, {
+      method: request.method,
+      headers: request.headers,
+      signal: request.signal,
+    }),
+});
 export class NotFoundError extends Error {
   constructor(message = 'Not found') { super(message); this.name = 'NotFoundError'; }
 }
@@ -48,12 +63,16 @@ type ApiOptions = {
   signal?: AbortSignal;
 };
 
-// Fetch failures and 503 responses; apiFetch retries these. Still a NetworkError to callers.
+// Shape shared by openapi-fetch results and the raw-fetch fallback below.
+type ApiResult = { data?: unknown; error?: unknown; response: Response };
+type ApiCall = (signal: AbortSignal) => Promise<ApiResult>;
+
+// Fetch failures and 503 responses; apiRequest retries these. Still a NetworkError to callers.
 class RetryableNetworkError extends NetworkError {}
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function apiFetchOnce<T>(path: string, options: ApiOptions): Promise<T> {
+async function apiRequestOnce<T>(call: ApiCall, options: ApiOptions): Promise<T> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
 
@@ -65,23 +84,16 @@ async function apiFetchOnce<T>(path: string, options: ApiOptions): Promise<T> {
     }
   }
 
-  const method = options.method ?? 'GET';
-  const init: RequestInit = { method, signal: controller.signal };
-  if (options.body !== undefined) {
-    init.headers = { 'Content-Type': 'application/json' };
-    init.body = JSON.stringify(options.body);
-  }
-
   try {
-    const res = await fetch(`${API_BASE}${path}`, init);
-    if (res.status === 404) throw new NotFoundError();
-    if (!res.ok) {
-      const detail = await res.text().catch(() => '');
-      const message = `Unexpected response: ${res.status} ${detail}`;
-      if (res.status === 503) throw new RetryableNetworkError(message);
+    const { data, error, response } = await call(controller.signal);
+    if (response.status === 404) throw new NotFoundError();
+    if (!response.ok) {
+      const detail = error === undefined ? '' : typeof error === 'string' ? error : JSON.stringify(error);
+      const message = `Unexpected response: ${response.status} ${detail}`;
+      if (response.status === 503) throw new RetryableNetworkError(message);
       throw new NetworkError(message);
     }
-    return (await res.json()) as T;
+    return data as T;
   } catch (e) {
     if ((e as Error).name === 'AbortError') {
       throw new TimeoutError();
@@ -99,15 +111,39 @@ async function apiFetchOnce<T>(path: string, options: ApiOptions): Promise<T> {
  * Retries up to MAX_RETRIES times with exponential backoff on fetch network
  * errors and 503 responses. 4xx and other errors are thrown immediately.
  */
-async function apiFetch<T>(path: string, options: ApiOptions = {}): Promise<T> {
+async function apiRequest<T>(call: ApiCall, options: ApiOptions = {}): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
-      return await apiFetchOnce<T>(path, options);
+      return await apiRequestOnce<T>(call, options);
     } catch (e) {
       if (!(e instanceof RetryableNetworkError) || attempt >= MAX_RETRIES) throw e;
       await sleep(RETRY_BASE_DELAY_MS * 2 ** attempt);
     }
   }
+}
+
+/**
+ * Raw fetch for endpoints not yet declared in backend/openapi.yaml.
+ * Prefer the typed `client` once an endpoint is in the spec.
+ */
+function rawCall(path: string, options: ApiOptions): ApiCall {
+  return async (signal) => {
+    const method = options.method ?? 'GET';
+    const init: RequestInit = { method, signal };
+    if (options.body !== undefined) {
+      init.headers = { 'Content-Type': 'application/json' };
+      init.body = JSON.stringify(options.body);
+    }
+    const response = await fetch(`${API_BASE}${path}`, init);
+    if (!response.ok) {
+      return { response, error: await response.text().catch(() => '') };
+    }
+    return { response, data: await response.json() };
+  };
+}
+
+function apiFetch<T>(path: string, options: ApiOptions = {}): Promise<T> {
+  return apiRequest<T>(rawCall(path, options), options);
 }
 
 export interface MarketFilters {
@@ -155,7 +191,9 @@ export async function fetchMarkets(
  * Throws NotFoundError on 404.
  */
 export async function fetchMarketById(market_id: string): Promise<Market> {
-  return apiFetch<Market>(`/api/markets/${market_id}`);
+  return apiRequest<Market>((signal) =>
+    client.GET('/api/markets/{market_id}', { params: { path: { market_id } }, signal }),
+  );
 }
 
 export async function fetchActivityFeedToken(): Promise<string> {
@@ -179,7 +217,9 @@ export async function fetchBetsByMarket(market_id: string): Promise<Bet[]> {
  * Returns the full Portfolio object.
  */
 export async function fetchPortfolio(address: string): Promise<Portfolio> {
-  return apiFetch<Portfolio>(`/api/portfolio/${address}`);
+  return apiRequest<Portfolio>((signal) =>
+    client.GET('/api/portfolio/{address}', { params: { path: { address } }, signal }),
+  );
 }
 
 export interface BetsPage {
@@ -197,9 +237,15 @@ export async function fetchBetsByAddress(
   cursor: string | null,
   limit: number,
 ): Promise<BetsPage> {
-  const params = new URLSearchParams({ limit: limit.toString() });
-  if (cursor) params.set('cursor', cursor);
-  return apiFetch<BetsPage>(`/api/bets/${address}?${params.toString()}`);
+  return apiRequest<BetsPage>((signal) =>
+    client.GET('/api/bets/{bettor_address}', {
+      params: {
+        path: { bettor_address: address },
+        query: { cursor: cursor ?? undefined, limit },
+      },
+      signal,
+    }),
+  );
 }
 
 /**
@@ -207,7 +253,9 @@ export async function fetchBetsByAddress(
  * Returns aggregate MarketStats.
  */
 export async function fetchMarketStats(market_id: string): Promise<MarketStats> {
-  return apiFetch<MarketStats>(`/api/markets/${market_id}/stats`);
+  return apiRequest<MarketStats>((signal) =>
+    client.GET('/api/markets/{market_id}/stats', { params: { path: { market_id } }, signal }),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -335,8 +383,8 @@ export interface OracleReport {
 
 /** GET /api/oracle/reports/:match_id — oracle reports ordered by report time */
 export async function fetchOracleReports(match_id: string): Promise<OracleReport[]> {
-  const result = await apiFetch<{ match_id: string; reports: OracleReport[] }>(
-    `/api/oracle/reports/${encodeURIComponent(match_id)}`,
+  const result = await apiRequest<{ match_id: string; reports: OracleReport[] }>((signal) =>
+    client.GET('/api/oracle/reports/{match_id}', { params: { path: { match_id } }, signal }),
   );
   return result.reports.sort(
     (left, right) => Date.parse(left.timestamp) - Date.parse(right.timestamp),
