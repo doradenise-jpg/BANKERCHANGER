@@ -58,7 +58,8 @@ export function BetForm({ market }: BetFormProps): JSX.Element {
   const isAmountValid = !isNaN(amountNum) && amountNum > 0 && amountNum >= 1;
 
   const amountError = useMemo(() => {
-    if (!touched || amount.trim() === '') return null;
+    if (!touched) return null;
+    if (amount.trim() === '') return 'Enter an amount of at least 1 XLM.';
     if (isNaN(amountNum)) return 'Enter a valid number for the amount.';
     if (amountNum < 1) return 'Minimum bet is 1 XLM.';
     return null;
