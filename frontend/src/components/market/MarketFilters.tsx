@@ -113,9 +113,18 @@ export function MarketFilters({ onChange }: Readonly<MarketFiltersProps>): JSX.E
     setSearchInput(value);
     if (debounceRef.current) clearTimeout(debounceRef.current);
     debounceRef.current = setTimeout(() => {
+      // Skip no-op updates (value already matches the URL) to avoid a redundant fetch
+      if (value === (searchParams?.get('search') ?? '')) return;
       setParam({ search: value || null });
     }, 300);
   };
+
+  // Cancel any pending debounced search on unmount
+  useEffect(() => {
+    return () => {
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+    };
+  }, []);
 
   // Announce filter changes to assistive technology via aria-live region
   useEffect(() => {
