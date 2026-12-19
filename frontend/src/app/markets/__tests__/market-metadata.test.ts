@@ -38,7 +38,7 @@ describe('Market Detail Page Metadata', () => {
 
     expect(metadata.title).toBe('Jon Doe vs Jane Smith — Boxing Prediction Market');
     expect(metadata.description).toContain('Jon Doe vs Jane Smith');
-    expect(metadata.canonical).toContain('/markets/test-market-123');
+    expect(metadata.alternates?.canonical).toContain('/markets/test-market-123');
     expect(metadata.openGraph?.title).toBe('Jon Doe vs Jane Smith — Boxing Prediction Market');
     expect(metadata.openGraph?.description).toContain('Heavyweight');
     expect(metadata.openGraph?.type).toBe('website');
@@ -146,7 +146,7 @@ describe('Market Detail Page Metadata', () => {
 
     const metadata = await generateMetadata({ params: { market_id: 'specific-market-999' } });
 
-    expect(metadata.canonical).toContain('/markets/specific-market-999');
+    expect(metadata.alternates?.canonical).toContain('/markets/specific-market-999');
     expect(metadata.openGraph?.url).toContain('/markets/specific-market-999');
   });
 });

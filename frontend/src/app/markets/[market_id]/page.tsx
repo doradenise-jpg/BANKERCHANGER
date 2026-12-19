@@ -23,7 +23,7 @@ export async function generateMetadata({ params }: MarketDetailPageProps): Promi
     return {
       title,
       description,
-      canonical: url,
+      alternates: { canonical: url },
       openGraph: {
         title,
         description,
