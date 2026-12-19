@@ -3,7 +3,6 @@ version: '3.9'
 services:
   postgres:
     image: postgres:15-alpine
-    restart: unless-stopped
     environment:
       POSTGRES_USER: bankerchanger
       POSTGRES_PASSWORD: bankerchanger
@@ -23,7 +22,6 @@ services:
 
   redis:
     image: redis:7-alpine
-    restart: unless-stopped
     ports:
       - '6379:6379'
     healthcheck:
@@ -37,7 +35,6 @@ services:
 
   backend:
     build: ./backend
-    restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
@@ -62,7 +59,6 @@ services:
 
   indexer:
     build: ./indexer
-    restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
@@ -89,7 +85,6 @@ services:
 
   frontend:
     build: ./frontend
-    restart: unless-stopped
     depends_on:
       backend:
         condition: service_healthy
