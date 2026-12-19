@@ -7,6 +7,7 @@
 import { useState, useRef, useEffect } from 'react';
 import { useWallet } from '../../hooks/useWallet';
 import { stellarExplorerUrl } from '../../services/wallet';
+import { WalletInstallGuide } from '../ui/WalletInstallGuide';
 
 /** Freighter SVG logo mark (monochrome, 16 px) */
 function FreighterIcon(): JSX.Element {
@@ -126,21 +127,7 @@ export function WalletButton(): JSX.Element {
           >
             {freighterMissing && (
               <div className="p-4 border-b border-gray-800 bg-gray-900/90">
-                <p className="text-sm font-semibold text-white mb-1">
-                  Install Freighter to use BANKERCHANGER
-                </p>
-                <p className="text-xs text-gray-400 mb-3">
-                  Freighter is the recommended wallet extension for Stellar.
-                </p>
-                <a
-                  href="https://freighter.app"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-block px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-black text-xs font-semibold rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-gray-900 focus-visible:ring-amber-300"
-                >
-                  Install Freighter
-                  <span className="sr-only"> (opens in a new tab)</span>
-                </a>
+                <WalletInstallGuide />
               </div>
             )}
 
