@@ -13,6 +13,7 @@ const config: StorybookConfig = {
       ...webpackConfig.resolve.alias,
       '@': new URL('../src', import.meta.url).pathname,
       'next/link': new URL('./next-link.tsx', import.meta.url).pathname,
+      'next/navigation': new URL('./next-navigation.tsx', import.meta.url).pathname,
       '../../components/ui/ToastProvider$': new URL('./toast-provider.tsx', import.meta.url).pathname,
       '../components/ui/ToastProvider$': new URL('./toast-provider.tsx', import.meta.url).pathname,
     };
