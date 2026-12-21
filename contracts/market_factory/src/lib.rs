@@ -57,6 +57,7 @@ pub trait MarketInterface {
     fn emergency_unpause(env: Env, admin: Address) -> Result<(), ContractError>;
     fn get_status(env: Env) -> Result<MarketStatus, ContractError>;
     fn get_market_status(env: Env) -> Result<MarketStatus, ContractError>;
+    fn get_market_state(env: Env) -> Result<MarketState, ContractError>;
     fn refund_expired(env: Env, market_id: u64) -> Result<(), ContractError>;
     fn cancel_market(env: Env, caller: Address, reason: soroban_sdk::String) -> Result<(), ContractError>;
     fn finalize_resolution(env: Env, market_id: u64) -> Result<(), ContractError>;
@@ -389,7 +390,9 @@ impl MarketFactory {
         let pos = offset as u32;
         let mut fetched = 0u32;
         while (pos + fetched) < open.len() && fetched < cap {
-            result.push_back(open.get(pos + fetched).unwrap());
+            if let Some(id) = open.get(pos + fetched) {
+                result.push_back(id);
+            }
             fetched += 1;
         }
         result
@@ -784,6 +787,20 @@ impl MarketFactory {
         }
     }
 
+    /// Returns the full current state of a specific market (pool sizes, lock time,
+    /// odds snapshot, resolution status) so front-ends can verify state independently
+    /// of the backend API.
+    ///
+    /// # Errors
+    /// - `MarketNotFound`: Market ID does not exist or its state cannot be read
+    pub fn get_market_state(env: Env, market_id: u64) -> Result<MarketState, ContractError> {
+        let market_address = Self::get_market_address(env.clone(), market_id)?;
+        MarketClient::new(&env, &market_address)
+            .try_get_market_state()
+            .map_err(|_| ContractError::MarketNotFound)?
+            .map_err(|_| ContractError::MarketNotFound)
+    }
+
     /// Permissionless refund for an expired, unresolved market.
     ///
     /// # Errors
@@ -814,10 +831,14 @@ impl MarketFactory {
     ///
     /// Used by market contracts to cross-call and verify upgrade authorization.
     /// Returns the current admin (not the pending admin nominee).
-    pub fn get_admin(env: Env) -> Address {
-        env.storage().persistent()
+    ///
+    /// # Errors
+    /// - `NotAdmin`: Factory has not been initialized
+    pub fn get_admin(env: Env) -> Result<Address, ContractError> {
+        env.storage()
+            .persistent()
             .get(&ADMIN)
-            .expect("factory not initialized")
+            .ok_or(ContractError::NotAdmin)
     }
 
     /// Returns all market IDs currently tracked as open.
@@ -1686,7 +1707,7 @@ mod admin_transfer_tests {
         set_time(&env, 86_400);
         let ok = client.try_accept_admin(&new_admin);
         assert!(ok.is_ok());
-        assert_eq!(client.get_admin(), new_admin);
+        assert_eq!(client.get_admin().unwrap(), new_admin);
     }
 
     /// Tests deploy-time configurable timelock
@@ -1815,7 +1836,7 @@ mod admin_transfer_tests {
             client.try_accept_admin(&nominee).unwrap_err(),
             Ok(boxmeout_shared::errors::ContractError::AdminTransferExpired)
         );
-        assert_eq!(client.get_admin(), admin);
+        assert_eq!(client.get_admin().unwrap(), admin);
     }
 
     #[test]
@@ -1910,7 +1931,7 @@ mod task12_factory_market_integrity_tests {
         });
 
         // Verify storage maps persist and remain readable
-        assert_eq!(client.get_admin(), admin);
+        assert_eq!(client.get_admin().unwrap(), admin);
         assert_eq!(client.get_market_count(), 0u64);
         let oracles = client.get_oracles();
         assert_eq!(oracles.len(), 1);
@@ -2101,6 +2122,10 @@ mod task12_factory_market_integrity_tests {
         // Querying status of nonexistent market returns MarketNotFound
         let err_status = client.try_get_market_status(&999u64);
         assert_eq!(err_status.unwrap_err(), Ok(ContractError::MarketNotFound));
+
+        // Querying full state of nonexistent market returns MarketNotFound
+        let err_state = client.try_get_market_state(&999u64);
+        assert_eq!(err_state.unwrap_err(), Ok(ContractError::MarketNotFound));
 
         // Refund expired on nonexistent market returns MarketNotFound
         let err_refund = client.try_refund_expired(&999u64);

@@ -41,8 +41,14 @@ const FEE_COLLECTED: &str = "FEE_COLLECTED";
 const CLAIMING: &str = "CLAIMING";
 /// Emergency pause — when true all fund-moving operations are blocked
 const PAUSED: &str = "PAUSED";
-/// Pending oracle reports for 2-of-3 consensus
+/// Pending oracle reports for multi-oracle consensus
 const PENDING_REPORTS: &str = "PENDING_REPORTS";
+/// Number of distinct oracle confirmations required before resolution commits.
+const REQUIRED_CONFIRMATIONS: &str = "REQUIRED_CONFIRMATIONS";
+/// Default number of distinct oracle confirmations required for resolution.
+const DEFAULT_REQUIRED_CONFIRMATIONS: u32 = 2;
+/// Maximum number of distinct oracle confirmations accepted by the setter.
+const MAX_REQUIRED_CONFIRMATIONS: u32 = 10;
 /// Ledger number at which the dispute cooldown window expires for a ResolutionPending market.
 /// Written when consensus is reached and cleared when finalize_resolution completes.
 const COOLDOWN_END_LEDGER: &str = "COOLDOWN_END";
@@ -84,6 +90,8 @@ pub trait FactoryInterface {
     /// Returns the registered admin address of the factory.
     fn get_admin(env: Env) -> Address;
     fn market_cancelled(env: Env, market: Address, market_id: u64) -> Result<(), ContractError>;
+    /// Returns true if the oracle has been temporarily suspended in the registry.
+    fn is_oracle_paused(env: Env, oracle: Address) -> bool;
 }
 
 // ─── Cross-contract client for treasury fee deposits ─────────────────────────
@@ -121,6 +129,14 @@ pub struct MarketStateView {
     pub fee_bps: u32,
     pub venue: String,
     pub title_fight: bool,
+    /// Timestamp at which betting closes (scheduled_at - lock_before_secs).
+    pub lock_time: u64,
+    /// Odds snapshot derived from the current pool sizes.
+    pub odds: boxmeout_shared::types::OddsSnapshot,
+    /// True once the market has been resolved.
+    pub resolved: bool,
+    /// Timestamp at which the market was resolved (0 if unresolved).
+    pub resolved_at: u64,
 }
 
 #[contract]
@@ -374,6 +390,42 @@ impl Market {
             return val;
         }
         true
+    }
+
+    /// Returns the number of distinct oracle confirmations required for resolution.
+    fn required_confirmations(env: &Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&REQUIRED_CONFIRMATIONS)
+            .unwrap_or(DEFAULT_REQUIRED_CONFIRMATIONS)
+    }
+
+    /// Returns true if the oracle has been flagged as paused in the registry.
+    fn is_oracle_paused(env: &Env, oracle: &Address) -> Result<bool, ContractError> {
+        let factory: Address = env
+            .storage()
+            .persistent()
+            .get(&FACTORY)
+            .ok_or(ContractError::NotFactory)?;
+        let client = FactoryClient::new(env, &factory);
+        Ok(client.is_oracle_paused(&oracle.clone()))
+    }
+
+    /// Computes an `OddsSnapshot` from the current pool sizes.
+    fn odds_snapshot(state: &MarketState) -> boxmeout_shared::types::OddsSnapshot {
+        if state.total_pool > 0 {
+            boxmeout_shared::types::OddsSnapshot {
+                odds_a: (state.pool_a * 10_000 / state.total_pool) as u32,
+                odds_b: (state.pool_b * 10_000 / state.total_pool) as u32,
+                odds_draw: (state.pool_draw * 10_000 / state.total_pool) as u32,
+            }
+        } else {
+            boxmeout_shared::types::OddsSnapshot {
+                odds_a: 0,
+                odds_b: 0,
+                odds_draw: 0,
+            }
+        }
     }
 }
 
@@ -1067,6 +1119,11 @@ impl Market {
             return Err(ContractError::NotOracle);
         }
 
+        // A paused oracle may not submit reports until it is resumed.
+        if Self::is_oracle_paused(&env, &oracle)? {
+            return Err(ContractError::OraclePaused);
+        }
+
         // Expired reports must not block a fresh oracle round or influence consensus.
         Self::prune_stale_reports(&env);
 
@@ -1141,7 +1198,7 @@ impl Market {
                 .ed25519_verify(&whitelisted_pub_key, &msg, &report.signature);
         }
 
-        // EFFECTS — 2-of-3 consensus logic
+        // EFFECTS — threshold-based multi-oracle consensus logic
         let mut pending: Map<Address, OracleReport> = env
             .storage()
             .persistent()
@@ -1157,7 +1214,8 @@ impl Market {
         pending.set(oracle.clone(), report.clone());
         Self::save_pending_reports(&env, &pending);
 
-        // Count matching and conflicting reports
+        // Count distinct oracles agreeing with this report's outcome, and
+        // distinct oracles reporting a conflicting outcome.
         let mut matching_count = 1u32;
         let mut conflicting_count = 0u32;
 
@@ -1209,7 +1267,10 @@ impl Market {
         // Circuit Breaker: when consensus is reached, enter ResolutionPending
         // instead of immediately resolving. This gives admins a configurable
         // cooldown window to raise a dispute before payouts are unlocked.
-        let consensus_threshold = boxmeout_shared::amm::tier_oracle_consensus_threshold(tier_byte);
+        //
+        // Resolution only commits once `required_confirmations` distinct oracles
+        // agree on the same outcome. Conflicting reports never resolve a market.
+        let consensus_threshold = Self::required_confirmations(&env);
         if matching_count >= consensus_threshold {
             state.outcome = OptionalOutcome::Some(report.outcome.clone());
 
@@ -1263,8 +1324,9 @@ impl Market {
                 outcome_byte,
                 cooldown_end_ledger,
             );
-        } else if conflicting_count > 0 && matching_count == 1 {
-            // Emit event for conflicting report, wait for third oracle
+        } else if conflicting_count > 0 {
+            // Conflicting reports do not resolve the market; emit an event so
+            // frontends can surface the disagreement while awaiting more oracles.
             boxmeout_shared::emit_conflicting_oracle_report(&env, state.market_id, oracle);
         }
 
@@ -1810,7 +1872,11 @@ impl Market {
     ///   would silently lock those funds, so it is rejected.
     pub fn set_allow_draw(env: Env, admin: Address, allow_draw: bool) -> Result<(), ContractError> {
         admin.require_auth();
-        let factory: Address = env.storage().persistent().get(&FACTORY).unwrap();
+        let factory: Address = env
+            .storage()
+            .persistent()
+            .get(&FACTORY)
+            .ok_or(ContractError::NotFactory)?;
         if admin != factory {
             return Err(ContractError::Unauthorized);
         }
@@ -1837,18 +1903,27 @@ impl Market {
     }
 
     /// Returns market parameters without updating storage or invoking other contracts.
+    ///
+    /// Includes pool sizes, lock time, an odds snapshot derived from the current
+    /// pools, and resolution status/outcome so front-ends can verify state
+    /// independently of the backend API.
     pub fn get_market_state(env: Env) -> Result<MarketStateView, ContractError> {
         let state = Self::load_state(&env)?;
         let outcome = if state.status == MarketStatus::Resolved {
-            state.outcome
+            state.outcome.clone()
         } else {
             OptionalOutcome::None
         };
+        let lock_time = state
+            .fight
+            .scheduled_at
+            .saturating_sub(state.config.lock_before_secs);
+        let odds = Self::odds_snapshot(&state);
         Ok(MarketStateView {
             match_id: state.fight.match_id,
             fighter_a: state.fight.fighter_a,
             fighter_b: state.fight.fighter_b,
-            status: state.status,
+            status: state.status.clone(),
             scheduled_at: state.fight.scheduled_at,
             pool_a: state.pool_a,
             pool_b: state.pool_b,
@@ -1858,6 +1933,10 @@ impl Market {
             fee_bps: state.config.fee_bps,
             venue: state.fight.venue,
             title_fight: state.fight.title_fight,
+            lock_time,
+            odds,
+            resolved: state.status == MarketStatus::Resolved,
+            resolved_at: state.resolved_at,
         })
     }
 
@@ -1869,10 +1948,7 @@ impl Market {
     /// Returns the bettor's first unclaimed bet position, or None if no bet exists.
     pub fn get_bet(env: Env, bettor: Address) -> Option<BetRecord> {
         let bets = Self::load_bets(&env, &bettor);
-        if bets.is_empty() {
-            return None;
-        }
-        Some(bets.get(0).unwrap())
+        bets.get(0)
     }
 
     /// Returns the current odds for each outcome (in basis points).
@@ -1959,7 +2035,9 @@ impl Market {
             return result;
         }
         for i in start..end {
-            result.push_back(all.get(i).unwrap());
+            if let Some(record) = all.get(i) {
+                result.push_back(record);
+            }
         }
         result
     }
@@ -2219,6 +2297,59 @@ impl Market {
     /// Alias for emergency_unpause.
     pub fn unpause(env: Env, admin: Address) -> Result<(), ContractError> {
         Self::emergency_unpause(env, admin)
+    }
+
+    /// Sets the number of distinct oracle confirmations required before a
+    /// market resolution commits.
+    ///
+    /// # Errors
+    /// - `NotFactory`: Factory address not found in storage
+    /// - `NotAdmin`: Caller is not the factory or its registered admin
+    /// - `InvalidMarketParameters`: `required` is zero or exceeds the maximum
+    pub fn set_required_confirmations(
+        env: Env,
+        admin: Address,
+        required: u32,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        let factory: Address = env
+            .storage()
+            .persistent()
+            .get(&FACTORY)
+            .ok_or(ContractError::NotFactory)?;
+        let is_factory = admin == factory;
+        let is_factory_admin = if !is_factory {
+            let factory_client = FactoryClient::new(&env, &factory);
+            match factory_client.try_get_admin() {
+                Ok(Ok(fa)) => admin == fa,
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if !is_factory && !is_factory_admin {
+            return Err(ContractError::NotAdmin);
+        }
+        if required == 0 || required > MAX_REQUIRED_CONFIRMATIONS {
+            return Err(ContractError::InvalidMarketParameters);
+        }
+        env.storage()
+            .persistent()
+            .set(&REQUIRED_CONFIRMATIONS, &required);
+        env.storage()
+            .persistent()
+            .extend_ttl(&REQUIRED_CONFIRMATIONS, MAX_TTL, MAX_TTL);
+        boxmeout_shared::emit_config_updated(
+            &env,
+            soroban_sdk::String::from_str(&env, "required_confirmations"),
+            required as i128,
+        );
+        Ok(())
+    }
+
+    /// Returns the number of distinct oracle confirmations required for resolution.
+    pub fn get_required_confirmations(env: Env) -> u32 {
+        Self::required_confirmations(&env)
     }
 
     /// Upgrades the contract WASM. Only callable by the factory's registered admin.

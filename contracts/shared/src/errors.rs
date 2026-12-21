@@ -111,6 +111,12 @@ pub enum ContractError {
     WasmHashNotSet = 53,
     /// Oracle address is not on the factory whitelist
     OracleNotWhitelisted = 54,
+    /// Oracle has been paused by the admin and cannot submit resolutions
+    OraclePaused = 55,
+    /// Resolution attempted before the required number of oracle confirmations was reached
+    InsufficientConfirmations = 56,
+    /// Configured required_confirmations value is zero or out of range
+    InvalidConfirmationThreshold = 57,
 
     // ── Reentrancy ─────────────────────────────────────────
     /// A claim or refund transfer is already in progress
@@ -155,6 +161,8 @@ impl ContractError {
     pub const ArithmeticOverflow: Self = Self::MathOverflow;
     /// AMM could not allocate shares for the requested bet.
     pub const ZeroSharesAllocated: Self = Self::SlippageExceeded;
+    /// Legacy name for `InsufficientConfirmations`.
+    pub const ConfirmationThresholdNotMet: Self = Self::InsufficientConfirmations;
 }
 
 impl ContractError {

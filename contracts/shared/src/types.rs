@@ -174,6 +174,10 @@ pub struct MarketConfig {
     /// Seconds to wait after oracle consensus before resolution is finalised.
     /// The cooldown expires only after both this and dispute_cooldown_ledgers elapse.
     pub dispute_cooldown_secs: u64,
+    /// Number of distinct oracles that must agree on the same outcome before
+    /// the market resolution is committed. A value of 1 restores the legacy
+    /// "first valid submission wins" behaviour.
+    pub required_confirmations: u32,
 }
 
 /// Configuration passed to MarketFactory on initialization.
@@ -288,6 +292,72 @@ pub struct MarketState {
     /// AMM tier classification — determines liquidity requirements and slippage tolerance.
     /// Set at initialization; None for markets created before the tier system was introduced.
     pub tier: OptionalMarketTier,
+}
+
+/// Tracks how many oracles have confirmed a given outcome for a market.
+///
+/// Used by the threshold-based multi-oracle consensus mechanism: resolution
+/// only commits once `count` reaches `MarketConfig::required_confirmations`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleConfirmation {
+    /// On-chain market ID the confirmations apply to.
+    pub market_id: u64,
+    /// Outcome the oracles are confirming.
+    pub outcome: Outcome,
+    /// Number of distinct oracles that have confirmed this outcome so far.
+    pub count: u32,
+    /// Ledger timestamp of the most recent confirmation.
+    pub last_confirmed_at: u64,
+}
+
+/// Read-only snapshot of a market's full current state, returned by
+/// `get_market_state()`. Allows front-ends to verify pool sizes, lock time,
+/// odds and resolution status independently of the backend API.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MarketStateView {
+    /// On-chain market ID.
+    pub market_id: u64,
+    /// Current lifecycle status of the market.
+    pub status: MarketStatus,
+    /// Total stroops staked on FighterA.
+    pub pool_a: i128,
+    /// Total stroops staked on FighterB.
+    pub pool_b: i128,
+    /// Total stroops staked on Draw.
+    pub pool_draw: i128,
+    /// Sum of all three pools.
+    pub total_pool: i128,
+    /// Unix timestamp (seconds) after which bets are no longer accepted.
+    pub lock_time: u64,
+    /// Odds snapshot captured at the time of the query.
+    pub odds: OddsSnapshot,
+    /// None until the market is resolved.
+    pub outcome: OptionalOutcome,
+    /// 0 until the market is resolved.
+    pub resolved_at: u64,
+    /// Number of oracle confirmations required to commit resolution.
+    pub required_confirmations: u32,
+    /// Number of confirmations recorded so far for the leading outcome.
+    pub confirmations: u32,
+}
+
+/// Registration record for an oracle in the oracle registry.
+///
+/// Oracles can be temporarily suspended with `pause_oracle()` and restored
+/// with `resume_oracle()` without losing their registration.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleInfo {
+    /// Stellar address of the oracle.
+    pub address: Address,
+    /// Role assigned to the oracle (primary, fallback or admin).
+    pub role: OracleRole,
+    /// True while the oracle is suspended and its submissions are rejected.
+    pub paused: bool,
+    /// Unix timestamp (seconds) when the oracle was registered.
+    pub registered_at: u64,
 }
 
 /// Signed result report submitted by an oracle.
