@@ -84,17 +84,39 @@ export const BetPlacedSchema = z.object({
   market_id: z.string().min(1, 'market_id is required'),
   amount: positiveI128Schema,
   bettor: z.string().min(1).optional(),
+  outcome: z.string().min(1).optional(),
   side: z.string().min(1).optional(),
 });
 
 export const MarketCreatedSchema = z.object({
   market_id: z.string().min(1, 'market_id is required'),
+  creator: z.string().min(1).optional(),
+  scheduled_at: z.string().min(1).optional(),
   title: z.string().optional(),
 });
 
 export const MarketResolvedSchema = z.object({
   market_id: z.string().min(1, 'market_id is required'),
   outcome: z.string().optional(),
+  winning_outcome: z.string().min(1).optional(),
+  oracle_address: z.string().min(1).optional(),
+  winning_pool: nonNegativeI128Schema.optional(),
+  losing_pool: nonNegativeI128Schema.optional(),
+  fee: nonNegativeI128Schema.optional(),
+});
+
+export const MarketCancelledSchema = z.object({
+  market_id: z.string().min(1, 'market_id is required'),
+  cancelled_by: z.string().min(1).optional(),
+  reason: z.string().optional(),
+  cancelled_at: z.string().min(1).optional(),
+});
+
+export const FeesWithdrawnSchema = z.object({
+  market_id: z.string().min(1, 'market_id is required'),
+  recipient: z.string().min(1).optional(),
+  amount: positiveI128Schema,
+  timestamp: z.string().min(1).optional(),
 });
 
 export const LiquidityAddedSchema = z.object({
@@ -148,6 +170,10 @@ export const EVENT_SCHEMAS: Record<string, z.ZodSchema> = {
   MarketCreated: MarketCreatedSchema,
   market_resolved: MarketResolvedSchema,
   MarketResolved: MarketResolvedSchema,
+  market_cancelled: MarketCancelledSchema,
+  MarketCancelled: MarketCancelledSchema,
+  fees_withdrawn: FeesWithdrawnSchema,
+  FeesWithdrawn: FeesWithdrawnSchema,
   liquidity_added: LiquidityAddedSchema,
   LiquidityAdded: LiquidityAddedSchema,
   liquidity_removed: LiquidityRemovedSchema,

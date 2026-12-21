@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, Address, Env};
+use soroban_sdk::{contracttype, Address, Env, Symbol};
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -41,6 +41,24 @@ pub struct WinningsClaimed {
     pub market_id: u64,
     pub claimer: Address,
     pub amount: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MarketCancelled {
+    pub market_id: u64,
+    pub actor: Address,
+    pub reason: Symbol,
+    pub timestamp: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeesWithdrawn {
+    pub market_id: u64,
+    pub actor: Address,
+    pub amount: i128,
+    pub timestamp: u64,
 }
 
 pub fn emit_market_created(env: &Env, market_id: u64, creator: Address, scheduled_at: u64) {
@@ -105,6 +123,42 @@ pub fn emit_winnings_claimed(env: &Env, market_id: u64, claimer: Address, amount
             market_id,
             claimer,
             amount,
+        },
+    );
+}
+
+pub fn emit_market_cancelled(
+    env: &Env,
+    market_id: u64,
+    actor: Address,
+    reason: Symbol,
+    timestamp: u64,
+) {
+    env.events().publish(
+        (Symbol::new(env, "market_cancelled"), market_id),
+        MarketCancelled {
+            market_id,
+            actor,
+            reason,
+            timestamp,
+        },
+    );
+}
+
+pub fn emit_fees_withdrawn(
+    env: &Env,
+    market_id: u64,
+    actor: Address,
+    amount: i128,
+    timestamp: u64,
+) {
+    env.events().publish(
+        (Symbol::new(env, "fees_withdrawn"), market_id),
+        FeesWithdrawn {
+            market_id,
+            actor,
+            amount,
+            timestamp,
         },
     );
 }

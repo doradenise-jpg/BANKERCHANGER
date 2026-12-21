@@ -25,6 +25,8 @@ use boxmeout_shared::{
     },
 };
 
+mod events;
+
 // ─── Storage Keys ─────────────────────────────────────────────────────────────
 const STATE: &str = "STATE";
 /// Prefix for the per-bettor bets key: (BET_PREFIX, bettor) -> Vec<BetRecord>.
@@ -66,6 +68,14 @@ const MIN_SEED_LIQUIDITY: i128 = 10_000_000;
 const TOKEN: &str = "TOKEN";
 /// Grace period (24 hours) after scheduled fight start before expired market is refundable
 pub const EXPIRY_GRACE_PERIOD: u64 = 86_400;
+/// Prefix for the per-(bettor, market) bet counter: (BET_COUNT_PREFIX, bettor) -> u32
+const BET_COUNT_PREFIX: &str = "BET_CNT";
+/// Default cap on the number of bets a single address may place on one market.
+/// Used when the market config does not specify a positive limit.
+pub const DEFAULT_MAX_BETS_PER_USER_PER_MARKET: u32 = 50;
+/// Default minimum bet amount (in stroops) used when the market config does not
+/// specify a positive minimum. 0.1 XLM.
+pub const DEFAULT_MIN_BET_AMOUNT: i128 = 1_000_000;
 
 // ─── Storage TTL Constants ────────────────────────────────────────────────────
 /// Maximum TTL for market data (30 days in ledger entries)
@@ -166,6 +176,39 @@ impl Market {
 
     fn bet_key(env: &Env, bettor: &Address) -> (Symbol, Address) {
         (Symbol::new(env, BET_PREFIX), bettor.clone())
+    }
+
+    fn bet_count_key(env: &Env, bettor: &Address) -> (Symbol, Address) {
+        (Symbol::new(env, BET_COUNT_PREFIX), bettor.clone())
+    }
+
+    fn load_bet_count(env: &Env, bettor: &Address) -> u32 {
+        let key = Self::bet_count_key(env, bettor);
+        env.storage().persistent().get(&key).unwrap_or(0)
+    }
+
+    fn save_bet_count(env: &Env, bettor: &Address, count: u32) {
+        let key = Self::bet_count_key(env, bettor);
+        env.storage().persistent().set(&key, &count);
+        env.storage().persistent().extend_ttl(&key, MAX_TTL, MAX_TTL);
+    }
+
+    /// Effective minimum bet amount for this market.
+    fn effective_min_bet_amount(state: &MarketState) -> i128 {
+        if state.config.min_bet_amount > 0 {
+            state.config.min_bet_amount
+        } else {
+            DEFAULT_MIN_BET_AMOUNT
+        }
+    }
+
+    /// Effective per-user, per-market bet cap for this market.
+    fn effective_max_bets_per_user(state: &MarketState) -> u32 {
+        if state.config.max_bets_per_user_per_market > 0 {
+            state.config.max_bets_per_user_per_market
+        } else {
+            DEFAULT_MAX_BETS_PER_USER_PER_MARKET
+        }
     }
 
     fn load_bets(env: &Env, bettor: &Address) -> Vec<BetRecord> {
@@ -496,11 +539,17 @@ impl Market {
         if amount <= 0 {
             return Err(ContractError::InvalidAmount);
         }
-        if amount < state.config.min_bet_amount {
-            return Err(ContractError::BelowMinimum);
+        if amount < Self::effective_min_bet_amount(&state) {
+            return Err(ContractError::BetTooLow);
         }
         if amount > state.config.max_bet {
             return Err(ContractError::BetTooLarge);
+        }
+
+        // Per-user, per-market bet-count cap (wash-trading protection).
+        let bet_count = Self::load_bet_count(&env, &bettor);
+        if bet_count >= Self::effective_max_bets_per_user(&state) {
+            return Err(ContractError::MaxBetsPerUserExceeded);
         }
 
         let mut bets = Self::load_bets(&env, &bettor);
@@ -619,6 +668,7 @@ impl Market {
         let is_first_bet = bets.is_empty();
         bets.push_back(bet.clone());
         Self::save_bets(&env, &bettor, &bets);
+        Self::save_bet_count(&env, &bettor, bet_count.saturating_add(1));
         Self::extend_claim_ttl(&env, &bettor);
 
         if is_first_bet {
@@ -648,6 +698,19 @@ impl Market {
             new_state.market_id,
             bet.clone(),
             odds_at_bet_time,
+        );
+
+        // Structured indexer event for the state-changing bet.
+        events::emit_bet_placed(
+            &env,
+            new_state.market_id,
+            bettor.clone(),
+            side.clone(),
+            amount,
+            new_state.pool_a,
+            new_state.pool_b,
+            new_state.pool_draw,
+            new_state.total_pool,
         );
 
         // ── AMM PIPELINE EVENTS (issues #473–#476) ────────────────────────────
@@ -1629,6 +1692,15 @@ impl Market {
         boxmeout_shared::emit_market_cancelled(
             &env,
             state.market_id,
+            caller.clone(),
+            reason.clone(),
+            env.ledger().timestamp(),
+        );
+
+        // Structured indexer event for the cancellation.
+        events::emit_market_cancelled(
+            &env,
+            state.market_id,
             caller,
             reason,
             env.ledger().timestamp(),
@@ -1683,6 +1755,18 @@ impl Market {
         env.storage().persistent().remove(&COOLDOWN_END_LEDGER);
         env.storage().persistent().remove(&COOLDOWN_END_TIMESTAMP);
         boxmeout_shared::emit_resolution_finalized(&env, state.market_id, outcome_byte);
+
+        // Structured indexer event for the finalized oracle resolution.
+        events::emit_market_resolved(
+            &env,
+            state.market_id,
+            outcome,
+            env.current_contract_address(),
+            state.pool_a,
+            state.pool_b,
+            state.pool_draw,
+            state.total_pool,
+        );
         Ok(())
     }
 
@@ -1788,7 +1872,19 @@ impl Market {
 
         // Include the admin address so on-chain audits can distinguish
         // oracle-resolved markets from admin-overridden (dispute) resolutions.
-        boxmeout_shared::emit_market_resolved(&env, state.market_id, final_outcome, admin);
+        boxmeout_shared::emit_market_resolved(&env, state.market_id, final_outcome.clone(), admin.clone());
+
+        // Structured indexer event for the admin dispute resolution.
+        events::emit_market_resolved(
+            &env,
+            state.market_id,
+            final_outcome,
+            admin,
+            state.pool_a,
+            state.pool_b,
+            state.pool_draw,
+            state.total_pool,
+        );
         Ok(())
     }
 
@@ -1922,6 +2018,11 @@ impl Market {
             None => return 0,
         };
         boxmeout_shared::math::calculate_payout(amount, net_pool, winning_pool).unwrap_or(0)
+    }
+
+    /// Returns the number of bets placed by `bettor` on this market.
+    pub fn get_bet_count(env: Env, bettor: Address) -> u32 {
+        Self::load_bet_count(&env, &bettor)
     }
 
     /// Returns the number of unique bettors in this market.
@@ -2100,6 +2201,72 @@ impl Market {
             &env,
             soroban_sdk::String::from_str(&env, "dispute_window_secs"),
             window_secs as i128,
+        );
+        Ok(())
+    }
+
+    /// Sets the minimum bet amount enforced by `place_bet`.
+    ///
+    /// # Errors
+    /// - `Unauthorized`: Caller is not the factory admin, or amount is not positive
+    pub fn set_min_bet_amount(
+        env: Env,
+        admin: Address,
+        min_bet_amount: i128,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        let factory: Address = env
+            .storage()
+            .persistent()
+            .get(&FACTORY)
+            .ok_or(ContractError::NotFactory)?;
+        if admin != factory && admin != FactoryClient::new(&env, &factory).get_admin() {
+            return Err(ContractError::NotAdmin);
+        }
+        if min_bet_amount <= 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+        let mut state = Self::load_state(&env)?;
+        state.config.min_bet_amount = min_bet_amount;
+        Self::save_state(&env, &state);
+        Self::extend_market_ttl(&env);
+        boxmeout_shared::emit_config_updated(
+            &env,
+            soroban_sdk::String::from_str(&env, "min_bet_amount"),
+            min_bet_amount,
+        );
+        Ok(())
+    }
+
+    /// Sets the per-user, per-market bet-count cap enforced by `place_bet`.
+    ///
+    /// # Errors
+    /// - `Unauthorized`: Caller is not the factory admin, or limit is zero
+    pub fn set_max_bets_per_user(
+        env: Env,
+        admin: Address,
+        max_bets: u32,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        let factory: Address = env
+            .storage()
+            .persistent()
+            .get(&FACTORY)
+            .ok_or(ContractError::NotFactory)?;
+        if admin != factory && admin != FactoryClient::new(&env, &factory).get_admin() {
+            return Err(ContractError::NotAdmin);
+        }
+        if max_bets == 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+        let mut state = Self::load_state(&env)?;
+        state.config.max_bets_per_user_per_market = max_bets;
+        Self::save_state(&env, &state);
+        Self::extend_market_ttl(&env);
+        boxmeout_shared::emit_config_updated(
+            &env,
+            soroban_sdk::String::from_str(&env, "max_bets_per_user_per_market"),
+            max_bets as i128,
         );
         Ok(())
     }
