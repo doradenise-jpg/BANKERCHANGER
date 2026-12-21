@@ -10533,4 +10533,60 @@ mod cancellation_and_state_tests {
             Err(Ok(ContractError::NoBetsFound)),
         );
     }
+
+    /// End-to-end integration test for the full bet-to-claim lifecycle:
+    /// initialize -> create market -> place bets on both sides -> resolve -> claim.
+    #[test]
+    fn full_bet_to_claim_lifecycle_end_to_end() {
+        let env = Env::default();
+        let (client, _factory, _admin, token, _fight, _config) = setup(&env);
+
+        // Stage 1: market is open and pools are empty.
+        assert_eq!(client.get_status(), MarketStatus::Open);
+        assert_eq!(client.get_pool_sizes(), (0, 0, 0));
+
+        // Stage 2: two distinct bettors back opposite sides.
+        let winner = Address::generate(&env);
+        let loser = Address::generate(&env);
+        let asset = StellarAssetClient::new(&env, &token);
+        asset.mint(&winner, &1_000);
+        asset.mint(&loser, &1_000);
+
+        client.place_bet(&winner, &BetSide::FighterA, &1_000, &token, &0);
+        client.place_bet(&loser, &BetSide::FighterB, &1_000, &token, &0);
+
+        assert_eq!(client.get_pool_sizes(), (1_000, 1_000, 0));
+        let state = client.get_state();
+        assert_eq!(state.total_pool, 2_000);
+        assert_eq!(state.status, MarketStatus::Open);
+
+        // Stage 3: resolve the market in favour of FighterA.
+        let mut resolved = state;
+        resolved.status = MarketStatus::Resolved;
+        resolved.outcome = OptionalOutcome::Some(Outcome::FighterA);
+        env.as_contract(&client.address, || {
+            env.storage().persistent().set(&STATE, &resolved)
+        });
+        assert_eq!(client.get_status(), MarketStatus::Resolved);
+
+        // Stage 4: winning bettor claims winnings.
+        // fee = 2_000 * 200 / 10_000 = 40; net pool = 1_960; payout = 1_960.
+        let receipt = client.claim_winnings(&winner, &token);
+        assert_eq!(receipt.fee_deducted, 40);
+        assert_eq!(receipt.amount_won, 1_960);
+
+        let token_client = TokenClient::new(&env, &token);
+        assert_eq!(token_client.balance(&winner), 1_960);
+        assert_eq!(token_client.balance(&client.address), 0);
+
+        // Stage 5: losing bettor cannot claim, and the winner cannot double-claim.
+        assert_eq!(
+            client.try_claim_winnings(&loser, &token),
+            Err(Ok(ContractError::NoBetsFound)),
+        );
+        assert_eq!(
+            client.try_claim_winnings(&winner, &token),
+            Err(Ok(ContractError::NoBetsFound)),
+        );
+    }
 }
