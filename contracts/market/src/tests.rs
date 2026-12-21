@@ -10534,3 +10534,287 @@ mod cancellation_and_state_tests {
         );
     }
 }
+
+// ============================================================
+// ISSUES #1205 / #1206: cancel_market() and update_lock_time()
+// ============================================================
+#[cfg(test)]
+mod cancel_market_and_update_lock_time_tests {
+    use crate::{Market, MarketClient, STATE};
+    use boxmeout_shared::{
+        errors::ContractError,
+        event_parser::parse_market_cancelled_event,
+        types::{BetSide, FightDetails, MarketConfig, MarketStatus},
+    };
+    use soroban_sdk::{
+        contract, contractimpl,
+        testutils::{Address as _, Events, Ledger},
+        token::{Client as TokenClient, StellarAssetClient},
+        Address, Env, String, Symbol, TryFromVal,
+    };
+
+    #[contract]
+    struct TestFactory;
+
+    #[contractimpl]
+    impl TestFactory {
+        pub fn get_admin(env: Env) -> Address {
+            env.storage().instance().get(&"ADMIN").unwrap()
+        }
+    }
+
+    fn setup(
+        env: &Env,
+    ) -> (
+        MarketClient<'static>,
+        Address,
+        Address,
+        Address,
+        FightDetails,
+        MarketConfig,
+    ) {
+        env.mock_all_auths();
+        env.ledger()
+            .with_mut(|ledger| ledger.max_entry_ttl = 6_311_520);
+        let factory = env.register(TestFactory, ());
+        let admin = Address::generate(env);
+        env.as_contract(&factory, || env.storage().instance().set(&"ADMIN", &admin));
+        let token = env
+            .register_stellar_asset_contract_v2(admin.clone())
+            .address();
+        let treasury = Address::generate(env);
+        let fight = FightDetails {
+            match_id: String::from_str(env, "fight-1205"),
+            fighter_a: String::from_str(env, "Alpha"),
+            fighter_b: String::from_str(env, "Beta"),
+            weight_class: String::from_str(env, "Heavyweight"),
+            scheduled_at: 1_000,
+            venue: String::from_str(env, "Arena"),
+            title_fight: true,
+        };
+        let config = MarketConfig {
+            min_bet_amount: 100,
+            max_bet_share_bps: 10_000,
+            max_bet: 100_000,
+            fee_bps: 200,
+            lock_before_secs: 50,
+            resolution_window: 100,
+            tier: 0,
+            dispute_cooldown_ledgers: 1,
+            dispute_cooldown_secs: 1,
+        };
+        let market = env.register(Market, ());
+        let client = MarketClient::new(env, &market);
+        client.initialize(&factory, &1205, &fight, &config, &treasury, &0);
+        (client, factory, admin, token, fight, config)
+    }
+
+    // ── cancel_market(): authorization ───────────────────────────────────────
+
+    #[test]
+    fn cancel_market_rejects_non_admin_caller() {
+        let env = Env::default();
+        let (client, _factory, _admin, _token, _, _) = setup(&env);
+        let stranger = Address::generate(&env);
+        let reason = String::from_str(&env, "Fight postponed");
+
+        assert_eq!(
+            client.try_cancel_market(&stranger, &reason),
+            Err(Ok(ContractError::Unauthorized)),
+        );
+        assert_eq!(client.get_status(), MarketStatus::Open);
+    }
+
+    #[test]
+    fn cancel_market_accepts_factory_admin() {
+        let env = Env::default();
+        let (client, factory, _admin, _token, _, _) = setup(&env);
+        let reason = String::from_str(&env, "Fight cancelled");
+
+        client.cancel_market(&factory, &reason);
+        assert_eq!(client.get_status(), MarketStatus::Cancelled);
+    }
+
+    // ── cancel_market(): invalid state rejection ─────────────────────────────
+
+    #[test]
+    fn cancel_market_rejects_already_cancelled_market() {
+        let env = Env::default();
+        let (client, factory, _admin, _token, _, _) = setup(&env);
+        let reason = String::from_str(&env, "Fight cancelled");
+
+        client.cancel_market(&factory, &reason);
+        assert_eq!(
+            client.try_cancel_market(&factory, &reason),
+            Err(Ok(ContractError::InvalidMarketStatus)),
+        );
+    }
+
+    #[test]
+    fn cancel_market_rejects_resolved_market() {
+        let env = Env::default();
+        let (client, factory, _admin, _token, _, _) = setup(&env);
+        let mut state = client.get_state();
+        state.status = MarketStatus::Resolved;
+        env.as_contract(&client.address, || {
+            env.storage().persistent().set(&STATE, &state)
+        });
+
+        assert_eq!(
+            client.try_cancel_market(&factory, &String::from_str(&env, "Too late")),
+            Err(Ok(ContractError::InvalidMarketStatus)),
+        );
+    }
+
+    // ── cancel_market(): full refund of all bettors ──────────────────────────
+
+    #[test]
+    fn cancel_market_refunds_every_bettor_on_every_side() {
+        let env = Env::default();
+        let (client, factory, _admin, token, _, _) = setup(&env);
+        let bettor_a = Address::generate(&env);
+        let bettor_b = Address::generate(&env);
+        let bettor_draw = Address::generate(&env);
+        let asset = StellarAssetClient::new(&env, &token);
+        asset.mint(&bettor_a, &1_000);
+        asset.mint(&bettor_b, &2_000);
+        asset.mint(&bettor_draw, &3_000);
+
+        client.place_bet(&bettor_a, &BetSide::FighterA, &1_000, &token, &0);
+        client.place_bet(&bettor_b, &BetSide::FighterB, &2_000, &token, &0);
+        client.place_bet(&bettor_draw, &BetSide::Draw, &3_000, &token, &0);
+
+        let token_client = TokenClient::new(&env, &token);
+        assert_eq!(token_client.balance(&client.address), 6_000);
+
+        client.cancel_market(&factory, &String::from_str(&env, "Fight postponed"));
+
+        assert_eq!(client.get_status(), MarketStatus::Cancelled);
+        assert_eq!(token_client.balance(&bettor_a), 1_000);
+        assert_eq!(token_client.balance(&bettor_b), 2_000);
+        assert_eq!(token_client.balance(&bettor_draw), 3_000);
+        assert_eq!(token_client.balance(&client.address), 0);
+    }
+
+    // ── cancel_market(): event emission ──────────────────────────────────────
+
+    #[test]
+    fn cancel_market_emits_cancelled_event_with_reason_and_admin() {
+        let env = Env::default();
+        let (client, factory, admin, _token, _, _) = setup(&env);
+        let reason = String::from_str(&env, "Fight postponed");
+
+        client.cancel_market(&admin, &reason);
+
+        let cancellation = env
+            .events()
+            .all()
+            .iter()
+            .filter(|(address, _, _)| *address == client.address)
+            .find_map(|(_, topics, data)| parse_market_cancelled_event(&env, &topics, &data).ok())
+            .expect("cancel_market must emit a market_cancelled event");
+        assert_eq!(cancellation.reason, reason);
+        assert_eq!(cancellation.cancelled_by, admin);
+        let _ = factory;
+    }
+
+    // ── update_lock_time(): authorization ────────────────────────────────────
+
+    #[test]
+    fn update_lock_time_rejects_non_admin_caller() {
+        let env = Env::default();
+        let (client, _factory, _admin, _token, _, _) = setup(&env);
+        let stranger = Address::generate(&env);
+
+        assert_eq!(
+            client.try_update_lock_time(&stranger, &100u64),
+            Err(Ok(ContractError::Unauthorized)),
+        );
+        assert_eq!(client.get_state().config.lock_before_secs, 50);
+    }
+
+    // ── update_lock_time(): bounds validation ────────────────────────────────
+
+    #[test]
+    fn update_lock_time_rejects_lock_window_at_or_past_scheduled_time() {
+        let env = Env::default();
+        let (client, factory, _admin, _token, fight, _) = setup(&env);
+
+        // Lock window equal to the full scheduled_at would leave no betting window.
+        assert_eq!(
+            client.try_update_lock_time(&factory, &fight.scheduled_at),
+            Err(Ok(ContractError::InvalidMarketParameters)),
+        );
+        assert_eq!(
+            client.try_update_lock_time(&factory, &(fight.scheduled_at + 1)),
+            Err(Ok(ContractError::InvalidMarketParameters)),
+        );
+        assert_eq!(client.get_state().config.lock_before_secs, 50);
+    }
+
+    #[test]
+    fn update_lock_time_rejects_zero_lock_window() {
+        let env = Env::default();
+        let (client, factory, _admin, _token, _, _) = setup(&env);
+
+        assert_eq!(
+            client.try_update_lock_time(&factory, &0u64),
+            Err(Ok(ContractError::InvalidMarketParameters)),
+        );
+        assert_eq!(client.get_state().config.lock_before_secs, 50);
+    }
+
+    #[test]
+    fn update_lock_time_rejects_when_market_not_open() {
+        let env = Env::default();
+        let (client, factory, _admin, _token, _, _) = setup(&env);
+        let mut state = client.get_state();
+        state.status = MarketStatus::Locked;
+        env.as_contract(&client.address, || {
+            env.storage().persistent().set(&STATE, &state)
+        });
+
+        assert_eq!(
+            client.try_update_lock_time(&factory, &100u64),
+            Err(Ok(ContractError::InvalidMarketStatus)),
+        );
+    }
+
+    // ── update_lock_time(): successful update + event ────────────────────────
+
+    #[test]
+    fn update_lock_time_updates_config_and_emits_event() {
+        let env = Env::default();
+        let (client, factory, _admin, _token, _, _) = setup(&env);
+
+        client.update_lock_time(&factory, &100u64);
+
+        assert_eq!(client.get_state().config.lock_before_secs, 100);
+
+        let event = env.events().all().last().unwrap();
+        let topic: Symbol = TryFromVal::try_from_val(&env, &event.1.get(0).unwrap()).unwrap();
+        assert_eq!(topic, Symbol::new(&env, "lock_time_updated"));
+        let new_lock: u64 = TryFromVal::try_from_val(&env, &event.2).unwrap();
+        assert_eq!(new_lock, 100);
+    }
+
+    #[test]
+    fn update_lock_time_tightening_window_blocks_bets_inside_new_window() {
+        let env = Env::default();
+        let (client, factory, _admin, token, fight, _) = setup(&env);
+        let bettor = Address::generate(&env);
+        StellarAssetClient::new(&env, &token).mint(&bettor, &1_000);
+
+        // Tighten the lock window so betting closes earlier.
+        client.update_lock_time(&factory, &200u64);
+        assert_eq!(client.get_state().config.lock_before_secs, 200);
+
+        // A bet placed inside the new (larger) lock window must be rejected.
+        env.ledger()
+            .with_mut(|ledger| ledger.timestamp = fight.scheduled_at - 150);
+        assert_eq!(
+            client.try_place_bet(&bettor, &BetSide::FighterA, &1_000, &token, &0),
+            Err(Ok(ContractError::BettingClosed)),
+        );
+    }
+}

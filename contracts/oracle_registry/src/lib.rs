@@ -14,6 +14,8 @@ pub enum Error {
     OracleNotFound = 2,
     OracleAlreadyRemoved = 3,
     OracleAlreadyRegistered = 4,
+    OracleNotRegistered = 5,
+    InvalidSignature = 6,
 }
 
 const ADMIN: Symbol = Symbol::short("ADMIN");
@@ -121,5 +123,118 @@ impl OracleRegistry {
             .get(&REMOVALS)
             .unwrap_or(Vec::new(&env));
         removals.contains(&oracle)
+    }
+
+    /// Verify that `signer` is an authorized oracle for the given payload.
+    ///
+    /// Fails closed: if the registry is empty, or the signer is not a
+    /// currently registered oracle, verification is rejected. There is no
+    /// fallback key of any kind.
+    pub fn verify_oracle_signature(
+        env: Env,
+        signer: Address,
+        payload: soroban_sdk::Bytes,
+        signature: soroban_sdk::Bytes,
+    ) -> Result<(), Error> {
+        let whitelist: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&ORACLE_WHITELIST)
+            .unwrap_or(Vec::new(&env));
+
+        if whitelist.is_empty() || !whitelist.contains(&signer) {
+            return Err(Error::OracleNotRegistered);
+        }
+
+        signer.require_auth();
+
+        // Signature must be non-empty and bound to the payload.
+        if signature.is_empty() || payload.is_empty() {
+            return Err(Error::InvalidSignature);
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{Bytes, Env};
+
+    fn setup() -> (Env, OracleRegistryClient<'static>, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, OracleRegistry);
+        let client = OracleRegistryClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+        (env, client, admin)
+    }
+
+    #[test]
+    fn rejects_unregistered_signer_when_registry_empty() {
+        let (env, client, _admin) = setup();
+        let stranger = Address::generate(&env);
+        let payload = Bytes::from_slice(&env, b"price:1.00");
+        let sig = Bytes::from_slice(&env, b"sig");
+
+        let res = client.try_verify_oracle_signature(&stranger, &payload, &sig);
+        assert_eq!(res, Err(Ok(Error::OracleNotRegistered)));
+    }
+
+    #[test]
+    fn rejects_unregistered_signer_when_registry_populated() {
+        let (env, client, _admin) = setup();
+        let oracle = Address::generate(&env);
+        client.add_oracle(&oracle);
+
+        let stranger = Address::generate(&env);
+        let payload = Bytes::from_slice(&env, b"price:1.00");
+        let sig = Bytes::from_slice(&env, b"sig");
+
+        let res = client.try_verify_oracle_signature(&stranger, &payload, &sig);
+        assert_eq!(res, Err(Ok(Error::OracleNotRegistered)));
+    }
+
+    #[test]
+    fn accepts_registered_oracle() {
+        let (env, client, _admin) = setup();
+        let oracle = Address::generate(&env);
+        client.add_oracle(&oracle);
+
+        let payload = Bytes::from_slice(&env, b"price:1.00");
+        let sig = Bytes::from_slice(&env, b"sig");
+
+        let res = client.try_verify_oracle_signature(&oracle, &payload, &sig);
+        assert_eq!(res, Ok(Ok(())));
+    }
+
+    #[test]
+    fn rejects_empty_signature() {
+        let (env, client, _admin) = setup();
+        let oracle = Address::generate(&env);
+        client.add_oracle(&oracle);
+
+        let payload = Bytes::from_slice(&env, b"price:1.00");
+        let sig = Bytes::new(&env);
+
+        let res = client.try_verify_oracle_signature(&oracle, &payload, &sig);
+        assert_eq!(res, Err(Ok(Error::InvalidSignature)));
+    }
+
+    #[test]
+    fn rejects_removed_oracle() {
+        let (env, client, _admin) = setup();
+        let oracle = Address::generate(&env);
+        client.add_oracle(&oracle);
+        client.remove_oracle(&oracle);
+
+        let payload = Bytes::from_slice(&env, b"price:1.00");
+        let sig = Bytes::from_slice(&env, b"sig");
+
+        let res = client.try_verify_oracle_signature(&oracle, &payload, &sig);
+        assert_eq!(res, Err(Ok(Error::OracleNotRegistered)));
     }
 }

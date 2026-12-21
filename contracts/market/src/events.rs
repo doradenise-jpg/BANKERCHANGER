@@ -108,3 +108,60 @@ pub fn emit_winnings_claimed(env: &Env, market_id: u64, claimer: Address, amount
         },
     );
 }
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MarketCancelled {
+    pub market_id: u64,
+    pub caller: Address,
+    pub reason: u32,
+    pub timestamp: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LockTimeUpdated {
+    pub market_id: u64,
+    pub old_lock_before_secs: u64,
+    pub new_lock_before_secs: u64,
+    pub updated_by: Address,
+    pub timestamp: u64,
+}
+
+pub fn emit_market_cancelled(
+    env: &Env,
+    market_id: u64,
+    caller: Address,
+    reason: u32,
+    timestamp: u64,
+) {
+    env.events().publish(
+        ("market_cancelled",),
+        MarketCancelled {
+            market_id,
+            caller,
+            reason,
+            timestamp,
+        },
+    );
+}
+
+pub fn emit_lock_time_updated(
+    env: &Env,
+    market_id: u64,
+    old_lock_before_secs: u64,
+    new_lock_before_secs: u64,
+    updated_by: Address,
+    timestamp: u64,
+) {
+    env.events().publish(
+        ("lock_time_updated",),
+        LockTimeUpdated {
+            market_id,
+            old_lock_before_secs,
+            new_lock_before_secs,
+            updated_by,
+            timestamp,
+        },
+    );
+}
