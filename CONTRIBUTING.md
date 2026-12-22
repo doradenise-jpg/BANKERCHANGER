@@ -76,7 +76,15 @@ This project was originally prototyped under the name **boxmeout**. The canonica
    npm run lint && npm test && npm run build
    ```
 4. Open a pull request against `main`. The PR description must reference the issue it addresses (`Closes #N`).
-5. A changelog entry is required for any PR that ships a user-visible change. Add it to `CHANGELOG.md` under `[Unreleased]`.
+5. A changelog entry is required for any PR that ships a user-visible change. Add it to [`CHANGELOG.md`](./CHANGELOG.md) under `[Unreleased]` — see the [Changelog](#changelog) section below.
+
+## Changelog
+
+All notable changes to this project are recorded in [`CHANGELOG.md`](./CHANGELOG.md), which follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) convention and [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (`MAJOR.MINOR.PATCH`).
+
+- **Format:** entries are grouped under version headings, with an always-present `[Unreleased]` section at the top. Within each version, changes are listed under the standard subsections: `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, and `Security`.
+- **Versioning policy:** `MAJOR` for breaking changes, `MINOR` for backwards-compatible new features, and `PATCH` for backwards-compatible bug fixes. Unreleased changes accumulate under `[Unreleased]` until a release is cut, at which point the section is renamed to the new version with its release date and a fresh `[Unreleased]` section is added.
+- **Contributor requirement:** any PR that ships a user-visible change **must** add an entry under `[Unreleased]` in the appropriate subsection (e.g. `Added`, `Changed`, `Fixed`, `Security`). Internal-only changes (refactors, tests, CI tweaks) do not require an entry.
 
 ## Commit Message Format
 

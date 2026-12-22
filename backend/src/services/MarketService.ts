@@ -4,23 +4,236 @@
 // Contributors: implement every function marked TODO.
 // ============================================================
 
-import type { Market, MarketStats, PlatformStats } from '../models/Market';
+import type { Market, MarketStats, PlatformMarketStats, PlatformStats, RecentMarketSummary } from '../models/Market';
 import type { Bet } from '../models/Bet';
 import { pool } from '../config/db';
 import * as cache from './cache.service';
 import * as StellarService from './StellarService';
 import { AppError } from '../utils/AppError';
+import { ERROR_CODES } from '../constants/errorCodes';
+import { requestContext } from '../utils/requestContext';
+import { logger } from '../utils/logger';
+
+// All production adapter queries share the same safe error boundary.
+async function marketQuery(sql: string, values?: unknown[]) {
+  try {
+    return await pool.query(sql, values);
+  } catch (err) {
+    logger.error({ err, requestId: requestContext.getStore()?.requestId }, 'Market database query failed');
+    const code = (err as { code?: string } | null)?.code;
+    if (code === '23505') throw AppError.conflict('Market record already exists', 'DATABASE_UNIQUE_CONFLICT');
+    if (code === '23503' || code === '23P01') throw AppError.conflict('Market operation conflicts with existing records', 'DATABASE_CONSTRAINT_CONFLICT');
+    throw AppError.internalError('Unable to process market query', ERROR_CODES.DATABASE_ERROR);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // DB adapter — thin abstraction so tests can inject a mock
 // ---------------------------------------------------------------------------
+// Valid state transitions for market status.
+// Enforced in updateMarketStatus to prevent invalid transitions.
+const VALID_TRANSITIONS: Record<string, string[]> = {
+  open:      ['locked', 'cancelled', 'disputed'],
+  locked:    ['resolved', 'cancelled', 'disputed'],
+  resolved:  ['disputed'],
+  disputed:  ['resolved'],
+  cancelled: [],
+};
+
+/**
+ * Validates a market status transition against the state machine.
+ * Throws AppError if the transition is not allowed.
+ */
+export function validateStatusTransition(currentStatus: string, newStatus: string): void {
+  const allowed = VALID_TRANSITIONS[currentStatus];
+  if (!allowed) {
+    throw new AppError(400, `Unknown market status: ${currentStatus}`);
+  }
+  if (!allowed.includes(newStatus)) {
+    throw new AppError(
+      400,
+      `Invalid status transition: ${currentStatus} → ${newStatus}. Allowed: ${allowed.join(', ') || 'none'}`,
+    );
+  }
+}
+
 export interface DbAdapter {
   findMarkets(filters?: MarketFilters): Promise<Market[]>;
+  findMarketsPage?(filters: MarketFilters | undefined, pagination: Pagination): Promise<MarketListResult>;
   findMarketById(market_id: string): Promise<Market | null>;
   findBetsByAddress(bettor_address: string): Promise<Bet[]>;
   findBetsByMarket(market_id: string, bettor_address?: string): Promise<Bet[]>;
   updateMarketStatus(market_id: string, status: string): Promise<void>;
 }
+
+function buildMarketWhere(filters?: MarketFilters): { sql: string; values: unknown[] } {
+  const whereClauses: string[] = ['m.deleted_at IS NULL'];
+  const values: unknown[] = [];
+
+  if (filters?.status) {
+    values.push(filters.status);
+    whereClauses.push(`m.status = $${values.length}`);
+  }
+  if (filters?.weight_class) {
+    values.push(filters.weight_class);
+    whereClauses.push(`m.weight_class = $${values.length}`);
+  }
+  if (filters?.fighter) {
+    values.push(`%${filters.fighter}%`);
+    whereClauses.push(`(m.fighter_a ILIKE $${values.length} OR m.fighter_b ILIKE $${values.length})`);
+  }
+  if (filters?.dateFrom) {
+    values.push(filters.dateFrom);
+    whereClauses.push(`m.scheduled_at >= $${values.length}`);
+  }
+  if (filters?.dateTo) {
+    values.push(filters.dateTo);
+    whereClauses.push(`m.scheduled_at <= $${values.length}`);
+  }
+
+  return {
+    sql: whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '',
+    values,
+  };
+}
+
+function marketOrderBy(filters?: MarketFilters): string {
+  if (filters?.sort === 'date_desc') return 'ORDER BY m.scheduled_at DESC';
+  if (filters?.sort === 'pool_desc') return 'ORDER BY m.total_pool DESC';
+  return 'ORDER BY m.scheduled_at ASC';
+}
+
+type MarketDbRow = Omit<Market, 'scheduled_at' | 'created_at' | 'updated_at' | 'resolved_at'> & {
+  scheduled_at: Date | string;
+  created_at: Date | string;
+  updated_at: Date | string;
+  resolved_at: Date | string | null;
+  bet_count?: number | string | null;
+};
+
+function mapMarketRow(row: MarketDbRow): Market & { bet_count: number } {
+  return {
+    ...row,
+    bet_count: Number(row.bet_count ?? 0),
+    scheduled_at: new Date(row.scheduled_at),
+    created_at: new Date(row.created_at),
+    updated_at: new Date(row.updated_at),
+    resolved_at: row.resolved_at ? new Date(row.resolved_at) : null,
+  };
+}
+
+async function queryMarketsPage(
+  filters: MarketFilters | undefined,
+  pagination: Pagination,
+): Promise<MarketListResult> {
+  const { sql: whereSql, values } = buildMarketWhere(filters);
+  const offset = (pagination.page - 1) * pagination.limit;
+  const [marketsResult, countResult] = await Promise.all([
+    marketQuery(
+      `SELECT m.*, COALESCE(b.bet_count, 0) AS bet_count
+       FROM markets m
+       LEFT JOIN (
+         SELECT market_id, COUNT(*) AS bet_count
+         FROM bets
+         GROUP BY market_id
+       ) b ON m.market_id = b.market_id
+       ${whereSql} ${marketOrderBy(filters)} LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
+      [...values, pagination.limit, offset],
+    ),
+    marketQuery(`SELECT COUNT(*) AS total FROM markets m ${whereSql}`, values),
+  ]);
+  const total = Number(countResult.rows[0]?.total ?? 0);
+
+  return {
+    markets: marketsResult.rows.map(mapMarketRow),
+    total,
+    hasNextPage: offset + pagination.limit < total,
+  };
+}
+
+export const defaultDbAdapter: DbAdapter = {
+  async findMarkets(filters?: MarketFilters): Promise<Market[]> {
+    const { sql: whereSql, values } = buildMarketWhere(filters);
+
+    const { rows } = await marketQuery(
+      `SELECT m.*, COALESCE(b.bet_count, 0) AS bet_count
+       FROM markets m
+       LEFT JOIN (
+         SELECT market_id, COUNT(*) AS bet_count
+         FROM bets
+         GROUP BY market_id
+       ) b ON m.market_id = b.market_id
+       ${whereSql} ${marketOrderBy(filters)}`,
+      values,
+    );
+
+    return rows.map(mapMarketRow);
+  },
+
+  findMarketsPage: queryMarketsPage,
+
+  async findMarketById(market_id: string): Promise<Market | null> {
+    const { rows } = await marketQuery(
+      `SELECT m.*, COALESCE(b.bet_count, 0) AS bet_count
+       FROM markets m
+       LEFT JOIN (
+         SELECT market_id, COUNT(*) AS bet_count
+         FROM bets
+         GROUP BY market_id
+       ) b ON m.market_id = b.market_id
+       WHERE m.market_id = $1 AND m.deleted_at IS NULL`,
+      [market_id],
+    );
+    if (rows.length === 0) return null;
+    const row = rows[0];
+    return {
+      ...row,
+      bet_count: Number(row.bet_count ?? 0),
+      scheduled_at: new Date(row.scheduled_at),
+      created_at: new Date(row.created_at),
+      updated_at: new Date(row.updated_at),
+      resolved_at: row.resolved_at ? new Date(row.resolved_at) : null,
+    } as Market & { bet_count: number };
+  },
+
+  async findBetsByAddress(bettor_address: string): Promise<Bet[]> {
+    const { rows } = await marketQuery(
+      'SELECT * FROM bets WHERE bettor_address = $1 ORDER BY placed_at DESC',
+      [bettor_address],
+    );
+    return rows.map((row) => ({
+      ...row,
+      placed_at: new Date(row.placed_at),
+      claimed_at: row.claimed_at ? new Date(row.claimed_at) : null,
+    } as Bet));
+  },
+
+  async findBetsByMarket(market_id: string, bettor_address?: string): Promise<Bet[]> {
+    const values: unknown[] = [market_id];
+    let sql = 'SELECT * FROM bets WHERE market_id = $1';
+
+    if (bettor_address) {
+      values.push(bettor_address);
+      sql += ` AND bettor_address = $${values.length}`;
+    }
+
+    sql += ' ORDER BY placed_at DESC';
+
+    const { rows } = await marketQuery(sql, values);
+    return rows.map((row) => ({
+      ...row,
+      placed_at: new Date(row.placed_at),
+      claimed_at: row.claimed_at ? new Date(row.claimed_at) : null,
+    } as Bet));
+  },
+
+  async updateMarketStatus(market_id: string, status: string): Promise<void> {
+    await marketQuery(
+      'UPDATE markets SET status = $1, updated_at = NOW() WHERE market_id = $2',
+      [status, market_id],
+    );
+  },
+};
 
 let _db: DbAdapter | null = null;
 
@@ -34,6 +247,18 @@ function db(): DbAdapter {
 }
 
 export { db };
+
+/**
+ * Updates a market's status after validating the state transition.
+ * Reads the current status from the DB, validates, then applies the update.
+ */
+export async function updateMarketStatus(market_id: string, newStatus: string): Promise<void> {
+  const market = await db().findMarketById(market_id);
+  if (!market) throw AppError.notFound(`Market not found: ${market_id}`);
+  validateStatusTransition(market.status, newStatus);
+  await db().updateMarketStatus(market_id, newStatus);
+  await invalidateMarketCache(market_id);
+}
 
 export interface MarketFilters {
   status?: string;
@@ -52,12 +277,23 @@ export interface Pagination {
 export interface MarketListResult {
   markets: Market[];
   total: number;
+  hasNextPage: boolean;
 }
+
+const MARKET_LIST_CACHE_TTL_SECONDS = 30;
 
 export interface MarketOdds {
   odds_a: number;   // Implied probability in basis points
   odds_b: number;
   odds_draw: number;
+}
+
+export interface LiveMarketOdds extends MarketOdds {
+  implied_probabilities: {
+    fighter_a: number;
+    fighter_b: number;
+    draw: number;
+  };
 }
 
 export interface MarketWithOdds extends Market {
@@ -87,7 +323,15 @@ export interface Portfolio {
   total_staked_xlm: number;
   total_won_xlm: number;
   total_lost_xlm: number;
+  net_xlm: number;
   pending_claims: Bet[];
+}
+
+export interface PortfolioRoi {
+  address: string;
+  roi: number;
+  win_rate: number;
+  streak: number;
 }
 
 export interface BettorStats {
@@ -112,7 +356,7 @@ export interface ProjectedPayout {
  *   2. Apply pagination (LIMIT / OFFSET)
  *   3. Check Redis cache — return cached result if fresh (TTL 30s)
  *   4. Query DB if cache miss; store result in cache before returning
- *   5. Sort by scheduled_at DESC by default
+ *   5. Sort by scheduled_at ASC by default
  */
 export async function getMarkets(
   filters?: MarketFilters,
@@ -123,15 +367,18 @@ export async function getMarkets(
   const fighterKey = filters?.fighter ?? '';
   const dateFromKey = filters?.dateFrom?.toISOString() ?? '';
   const dateToKey = filters?.dateTo?.toISOString() ?? '';
-  const sortKey = filters?.sort ?? 'date_desc';
+  const sortKey = filters?.sort ?? 'date_asc';
   const page = pagination?.page ?? 1;
   const limit = pagination?.limit ?? 50;
-  const cacheKey = `markets:${statusKey}:${weightKey}:${fighterKey}:${dateFromKey}:${dateToKey}:${sortKey}:${page}:${limit}`;
+  const cacheKey = `${cache.CACHE_TAGS.marketLists}:${statusKey}:${weightKey}:${fighterKey}:${dateFromKey}:${dateToKey}:${sortKey}:${page}:${limit}`;
   const cached = await cache.get<MarketListResult>(cacheKey);
   if (cached) return cached;
 
   let result: MarketListResult;
-  if (_db) {
+  const adapter = _db;
+  if (adapter?.findMarketsPage) {
+    result = await adapter.findMarketsPage(filters, { page, limit });
+  } else if (adapter) {
     const markets = await db().findMarkets(filters);
     const filtered = markets.filter((market) => {
       if (filters?.status && market.status !== filters.status) return false;
@@ -149,73 +396,59 @@ export async function getMarkets(
     });
 
     let sorted: Market[];
-    if (filters?.sort === 'date_asc') {
-      sorted = [...filtered].sort((a, b) => new Date(a.scheduled_at).getTime() - new Date(b.scheduled_at).getTime());
-    } else if (filters?.sort === 'pool_desc') {
+    if (filters?.sort === 'pool_desc') {
       sorted = [...filtered].sort((a, b) => Number(b.total_pool) - Number(a.total_pool));
-    } else {
+    } else if (filters?.sort === 'date_desc') {
       sorted = [...filtered].sort((a, b) => new Date(b.scheduled_at).getTime() - new Date(a.scheduled_at).getTime());
+    } else {
+      sorted = [...filtered].sort((a, b) => new Date(a.scheduled_at).getTime() - new Date(b.scheduled_at).getTime());
     }
 
     const offset = (page - 1) * limit;
     const paged = sorted.slice(offset, offset + limit);
-    result = { markets: paged, total: sorted.length };
+    result = { markets: paged, total: sorted.length, hasNextPage: offset + limit < sorted.length };
   } else {
-    const whereClauses: string[] = [];
-    const values: unknown[] = [];
-
-    if (filters?.status) {
-      values.push(filters.status);
-      whereClauses.push(`status = $${values.length}`);
+    try {
+      result = await queryMarketsPage(filters, { page, limit });
+    } catch (err) {
+      if (err instanceof AppError) throw err;
+      logger.error({ err }, 'MarketService.getMarkets: database query failed');
+      throw AppError.internalError('Failed to retrieve markets', ERROR_CODES.DATABASE_ERROR);
     }
-    if (filters?.weight_class) {
-      values.push(filters.weight_class);
-      whereClauses.push(`weight_class = $${values.length}`);
-    }
-    if (filters?.fighter) {
-      values.push(`%${filters.fighter}%`);
-      whereClauses.push(`(fighter_a ILIKE $${values.length} OR fighter_b ILIKE $${values.length})`);
-    }
-    if (filters?.dateFrom) {
-      values.push(filters.dateFrom);
-      whereClauses.push(`scheduled_at >= $${values.length}`);
-    }
-    if (filters?.dateTo) {
-      values.push(filters.dateTo);
-      whereClauses.push(`scheduled_at <= $${values.length}`);
-    }
-
-    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
-    const orderBySql = 
-      filters?.sort === 'date_asc' ? 'ORDER BY scheduled_at ASC' :
-      filters?.sort === 'pool_desc' ? 'ORDER BY total_pool DESC' :
-      'ORDER BY scheduled_at DESC';
-    const offset = (page - 1) * limit;
-
-    const rows = await pool.query(
-      `SELECT * FROM markets ${whereSql} ${orderBySql} LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
-      [...values, limit, offset],
-    );
-
-    const countRows = await pool.query(
-      `SELECT COUNT(*) AS total FROM markets ${whereSql}`,
-      values,
-    );
-
-    result = {
-      markets: rows.rows.map((row) => ({
-        ...row,
-        scheduled_at: new Date(row.scheduled_at),
-        created_at: new Date(row.created_at),
-        updated_at: new Date(row.updated_at),
-        resolved_at: row.resolved_at ? new Date(row.resolved_at) : null,
-      } as Market)),
-      total: Number(countRows.rows[0]?.total ?? 0),
-    };
   }
 
-  await cache.set(cacheKey, result, 30);
+  await cache.set(cacheKey, result, MARKET_LIST_CACHE_TTL_SECONDS);
   return result;
+}
+
+export async function invalidateMarketListCache(): Promise<void> {
+  await cache.invalidateTag(cache.CACHE_TAGS.marketLists);
+}
+
+/**
+ * Returns the ten most recently created markets, cached for five minutes.
+ */
+export async function getRecentMarkets(): Promise<RecentMarketSummary[]> {
+  const cacheKey = 'markets:recent';
+  const cached = await cache.get<RecentMarketSummary[]>(cacheKey);
+  if (cached) return cached;
+
+  const { rows } = await marketQuery(
+    `SELECT fighter_a, fighter_b, status, total_pool, created_at
+     FROM markets
+     ORDER BY created_at DESC
+     LIMIT 10`,
+  );
+  const markets: RecentMarketSummary[] = rows.map((row) => ({
+    fighter_a: row.fighter_a,
+    fighter_b: row.fighter_b,
+    status: row.status,
+    total_pool_xlm: (Number(row.total_pool) || 0) / 10_000_000,
+    created_at: new Date(row.created_at),
+  }));
+
+  await cache.set(cacheKey, markets, 300);
+  return markets;
 }
 
 /**
@@ -224,7 +457,7 @@ export async function getMarkets(
  */
 export async function invalidateMarketCache(market_id: string): Promise<void> {
   await cache.del(`market:${market_id}`);
-  await cache.delPattern(`markets:*`);
+  await invalidateMarketListCache();
   await cache.del(`market:${market_id}:stats`);
 }
 
@@ -247,22 +480,90 @@ export async function getMarketById(market_id: string): Promise<MarketWithOdds> 
   if (!market) throw AppError.notFound(`Market not found: ${market_id}`);
 
   const odds = await getMarketOdds(market_id);
-  const result: MarketWithOdds = { ...market, odds };
+  const result: MarketWithOdds = {
+    ...market,
+    odds,
+  };
 
   await cache.set(cacheKey, result, 10);
   return result;
 }
 
+export async function isMarketFavorited(user_id: string, market_id: string): Promise<boolean> {
+  const { rows } = await marketQuery(
+    `SELECT EXISTS (
+       SELECT 1
+       FROM user_market_favorites
+       WHERE user_id = $1 AND market_id = $2
+     ) AS is_favorited`,
+    [user_id, market_id],
+  );
+  return rows[0].is_favorited;
+}
+
+export async function favoriteMarket(user_id: string, market_id: string): Promise<void> {
+  const { rows } = await marketQuery(
+    `INSERT INTO user_market_favorites (user_id, market_id)
+     SELECT $1, m.market_id
+     FROM markets m
+     WHERE m.market_id = $2
+     ON CONFLICT (user_id, market_id) DO NOTHING
+     RETURNING market_id`,
+    [user_id, market_id],
+  );
+  if (rows.length > 0) return;
+
+  const marketExists = await marketQuery('SELECT 1 FROM markets WHERE market_id = $1', [market_id]);
+  if (marketExists.rows.length === 0) {
+    throw AppError.notFound(`Market not found: ${market_id}`);
+  }
+}
+
+export async function unfavoriteMarket(user_id: string, market_id: string): Promise<void> {
+  const { rows } = await marketQuery(
+    `DELETE FROM user_market_favorites
+     WHERE user_id = $1 AND market_id = $2
+     RETURNING market_id`,
+    [user_id, market_id],
+  );
+  if (rows.length > 0) return;
+
+  const marketExists = await marketQuery('SELECT 1 FROM markets WHERE market_id = $1', [market_id]);
+  if (marketExists.rows.length === 0) {
+    throw AppError.notFound(`Market not found: ${market_id}`);
+  }
+}
+
 /**
  * Returns live odds for a market.
  *
- * Formula: odds_x = floor((total_pool - fee) * 10_000 / pool_side)
- * Uses the net pool (total minus platform fee) to compute the actual payout
- * multiplier each outcome would return per unit staked.
+ * Formula: odds_x = floor(pool_side * 10_000 / total_pool)
  * Falls back to querying the Market contract via StellarService.readContractState()
  * if DB pool sizes are stale (updated_at older than 30 seconds).
  */
 export async function getMarketOdds(market_id: string): Promise<MarketOdds> {
+  const { pool_a, pool_b, pool_draw, total_pool } = await getCurrentMarketPools(market_id);
+
+  // No bets placed yet — return equal implied probabilities (33.33%) instead
+  // of dividing by zero, which would surface as NaN/Infinity → null in JSON.
+  if (total_pool === 0n) {
+    const EQUAL_PROBABILITY_BPS = Math.round(10000 / 3);
+    return { odds_a: EQUAL_PROBABILITY_BPS, odds_b: EQUAL_PROBABILITY_BPS, odds_draw: EQUAL_PROBABILITY_BPS };
+  }
+
+  return {
+    odds_a: pool_a === 0n ? 0 : Number((pool_a * 10000n) / total_pool),
+    odds_b: pool_b === 0n ? 0 : Number((pool_b * 10000n) / total_pool),
+    odds_draw: pool_draw === 0n ? 0 : Number((pool_draw * 10000n) / total_pool),
+  };
+}
+
+async function getCurrentMarketPools(market_id: string): Promise<{
+  pool_a: bigint;
+  pool_b: bigint;
+  pool_draw: bigint;
+  total_pool: bigint;
+}> {
   const market = await db().findMarketById(market_id);
   if (!market) throw AppError.notFound(`Market not found: ${market_id}`);
 
@@ -286,15 +587,51 @@ export async function getMarketOdds(market_id: string): Promise<MarketOdds> {
     total_pool = BigInt(market.total_pool);
   }
 
-  if (total_pool === 0n) return { odds_a: 0, odds_b: 0, odds_draw: 0 };
+  return {
+    pool_a,
+    pool_b,
+    pool_draw,
+    total_pool,
+  };
+}
 
-  const fee = (total_pool * BigInt(market.fee_bps)) / 10000n;
-  const net_pool = total_pool - fee;
+function normalizeOddsBps(poolA: bigint, poolB: bigint, poolDraw: bigint): [number, number, number] {
+  const pools = [poolA, poolB, poolDraw].map((pool) => pool > 0n ? pool : 0n);
+  const total = pools.reduce((sum, pool) => sum + pool, 0n);
+  if (total === 0n) return [3334, 3333, 3333];
+
+  const values = pools.map((pool) => ({
+    bps: Number((pool * 10_000n) / total),
+    remainder: (pool * 10_000n) % total,
+  }));
+  const remainder = 10_000 - values.reduce((sum, value) => sum + value.bps, 0);
+  const order = values
+    .map((value, index) => ({ index, remainder: value.remainder }))
+    .sort((a, b) => a.remainder === b.remainder ? a.index - b.index : a.remainder > b.remainder ? -1 : 1);
+  for (let i = 0; i < remainder; i++) {
+    values[order[i].index].bps++;
+  }
+
+  return [values[0].bps, values[1].bps, values[2].bps];
+}
+
+/**
+ * Returns real-time pool odds as normalized basis points and percentages.
+ * Does not use the cache; stale database pools are refreshed from Stellar RPC.
+ */
+export async function getLiveMarketOdds(market_id: string): Promise<LiveMarketOdds> {
+  const { pool_a, pool_b, pool_draw } = await getCurrentMarketPools(market_id);
+  const [odds_a, odds_b, odds_draw] = normalizeOddsBps(pool_a, pool_b, pool_draw);
 
   return {
-    odds_a: pool_a === 0n ? 0 : Number(net_pool * 10000n / pool_a),
-    odds_b: pool_b === 0n ? 0 : Number(net_pool * 10000n / pool_b),
-    odds_draw: pool_draw === 0n ? 0 : Number(net_pool * 10000n / pool_draw),
+    odds_a,
+    odds_b,
+    odds_draw,
+    implied_probabilities: {
+      fighter_a: odds_a / 100,
+      fighter_b: odds_b / 100,
+      draw: odds_draw / 100,
+    },
   };
 }
 
@@ -417,56 +754,29 @@ export async function getBetsByAddress(bettor_address: string): Promise<Bet[]> {
     return db().findBetsByAddress(bettor_address);
   }
 
-  const { rows } = await pool.query(
-    'SELECT * FROM bets WHERE bettor_address = $1 ORDER BY placed_at DESC',
-    [bettor_address],
-  );
+  try {
+    const { rows } = await marketQuery(
+      'SELECT * FROM bets WHERE bettor_address = $1 ORDER BY placed_at DESC',
+      [bettor_address],
+    );
 
-  return rows.map((row) => ({
-    ...row,
-    placed_at: new Date(row.placed_at),
-    claimed_at: row.claimed_at ? new Date(row.claimed_at) : null,
-  } as Bet));
+    return rows.map((row) => ({
+      ...row,
+      placed_at: new Date(row.placed_at),
+      claimed_at: row.claimed_at ? new Date(row.claimed_at) : null,
+    } as Bet));
+  } catch (err) {
+    if (err instanceof AppError) throw err;
+    logger.error({ err }, 'MarketService.getBetsByAddress: database query failed');
+    throw AppError.internalError('Failed to retrieve bets', ERROR_CODES.DATABASE_ERROR);
+  }
 }
 
 export async function getBettorStats(bettor_address: string): Promise<BettorStats> {
-  const bets = await getBetsByAddress(bettor_address);
-  const total_bets = bets.length;
-  const total_wagered_xlm = bets.reduce((sum, bet) => sum + Number(bet.amount) / 10_000_000, 0);
-  const total_winnings_xlm = bets.reduce(
-    (sum, bet) => sum + (bet.payout ? Number(bet.payout) / 10_000_000 : 0),
-    0,
-  );
+  const cacheKey = `bettor:${bettor_address}:stats`;
+  const cached = await cache.get<BettorStats>(cacheKey);
+  if (cached) return cached;
 
-  const winCount = bets.filter((bet) => bet.payout && BigInt(bet.payout) > 0n).length;
-  const win_rate = total_bets === 0 ? 0 : Math.round((winCount / total_bets) * 10000) / 100;
-
-  const favoriteFighterCounts = bets.reduce<Record<string, number>>((counts, bet) => {
-    counts[bet.side] = (counts[bet.side] || 0) + 1;
-    return counts;
-  }, {});
-
-  const favorite_fighter = Object.entries(favoriteFighterCounts).reduce<string | null>((winner, [side, count]) => {
-    if (winner === null) return side;
-    const currentCount = favoriteFighterCounts[winner] ?? 0;
-    return count > currentCount ? side : winner;
-  }, null);
-
-  return {
-    bettor_address,
-    total_bets,
-    total_wagered_xlm,
-    total_winnings_xlm,
-    win_rate,
-    favorite_fighter,
-  };
-}
-
-/**
- * Returns aggregate statistics for a bettor address.
- * Totals are computed in XLM. Returns zeroed stats when no bets exist.
- */
-export async function getBettorStats(bettor_address: string): Promise<BettorStats> {
   const bets = await getBetsByAddress(bettor_address);
   const total_bets = bets.length;
   const total_wagered_xlm = bets.reduce((sum, bet) => sum + Number(bet.amount) / 10_000_000, 0);
@@ -486,13 +796,17 @@ export async function getBettorStats(bettor_address: string): Promise<BettorStat
 
   const win_rate = total_bets === 0 ? 0 : Math.round((bets.filter((bet) => bet.claimed && bet.payout).length * 10000) / total_bets) / 100;
 
-  return {
+  const result: BettorStats = {
+    bettor_address,
     total_wagered_xlm,
     total_winnings_xlm,
     total_bets,
     win_rate,
     favorite_fighter,
   };
+
+  await cache.set(cacheKey, result, 60);
+  return result;
 }
 
 /**
@@ -517,12 +831,43 @@ export async function getBetsByMarket(
 
   sql += ' ORDER BY placed_at DESC';
 
-  const { rows } = await pool.query(sql, values);
-  return rows.map((row) => ({
-    ...row,
-    placed_at: new Date(row.placed_at),
-    claimed_at: row.claimed_at ? new Date(row.claimed_at) : null,
-  } as Bet));
+  try {
+    const { rows } = await marketQuery(sql, values);
+    return rows.map((row) => ({
+      ...row,
+      placed_at: new Date(row.placed_at),
+      claimed_at: row.claimed_at ? new Date(row.claimed_at) : null,
+    } as Bet));
+  } catch (err) {
+    if (err instanceof AppError) throw err;
+    logger.error({ err }, 'MarketService.getBetsByMarket: database query failed');
+    throw AppError.internalError('Failed to retrieve bets for market', ERROR_CODES.DATABASE_ERROR);
+  }
+}
+
+export interface OddsHistoryPoint {
+  placed_at: string;
+  /** Pool share per outcome in basis points (0–10000) at the time each bet was placed */
+  odds_a: number;
+  odds_b: number;
+  odds_draw: number;
+}
+
+/**
+ * Returns odds movement for a market as a chronological series, one point per
+ * bet that carries an odds snapshot. Derived from bets.odds_snapshot.
+ */
+export async function getOddsHistory(market_id: string): Promise<OddsHistoryPoint[]> {
+  const bets = await getBetsByMarket(market_id);
+  return bets
+    .filter((bet) => bet.odds_snapshot)
+    .reverse()
+    .map((bet) => ({
+      placed_at: new Date(bet.placed_at).toISOString(),
+      odds_a: Number(bet.odds_snapshot!.odds_a),
+      odds_b: Number(bet.odds_snapshot!.odds_b),
+      odds_draw: Number(bet.odds_snapshot!.odds_draw),
+    }));
 }
 
 /**
@@ -531,26 +876,60 @@ export async function getBetsByMarket(
  * Results cached in Redis for 60 seconds.
  */
 export async function getMarketStats(market_id: string): Promise<MarketStats> {
-  const cacheKey = `market:${market_id}:stats`;
+  const cacheKey = `market:${market_id}:stats:v2`;
   const cached = await cache.get<MarketStats>(cacheKey);
   if (cached) return cached;
 
-  const bets = await db().findBetsByMarket(market_id);
+  const [bets, odds] = await Promise.all([
+    db().findBetsByMarket(market_id),
+    getMarketOdds(market_id),
+  ]);
+  const totalStroops = bets.reduce((sum, bet) => sum + BigInt(bet.amount), 0n);
+  const bettorVolumes = new Map<string, bigint>();
+  for (const bet of bets) {
+    bettorVolumes.set(
+      bet.bettor_address,
+      (bettorVolumes.get(bet.bettor_address) ?? 0n) + BigInt(bet.amount),
+    );
+  }
 
-  const total_bets = bets.length;
-  const unique_bettors = new Set(bets.map(b => b.bettor_address)).size;
-  const amounts_xlm = bets.map(b => Number(b.amount) / 10_000_000);
-  const largest_bet_xlm = amounts_xlm.length > 0 ? Math.max(...amounts_xlm) : 0;
-  const average_bet_xlm = amounts_xlm.length > 0 ? amounts_xlm.reduce((s, a) => s + a, 0) / amounts_xlm.length : 0;
-  const total_pooled_xlm = amounts_xlm.reduce((s, a) => s + a, 0);
+  const top_bettors = [...bettorVolumes.entries()]
+    .sort(([addressA, volumeA], [addressB, volumeB]) =>
+      volumeA === volumeB ? addressA.localeCompare(addressB) : volumeA > volumeB ? -1 : 1,
+    )
+    .slice(0, 5)
+    .map(([bettor_address, volume]) => ({
+      bettor_address,
+      volume_xlm: Number(volume) / 10_000_000,
+    }));
+
+  const oddsShares = [odds.odds_a, odds.odds_b, odds.odds_draw];
+  const oddsTotal = oddsShares.reduce((sum, share) => sum + share, 0);
+  const normalizedShares = oddsTotal > 0 ? oddsShares : [1, 1, 1];
+  const shareTotal = normalizedShares.reduce((sum, share) => sum + share, 0);
+  const scaledShares = normalizedShares.map((share) => (share * 10_000) / shareTotal);
+  const distributionHundredths = scaledShares.map(Math.floor);
+  let remainder = 10_000 - distributionHundredths.reduce((sum, share) => sum + share, 0);
+  const remainderOrder = scaledShares
+    .map((share, index) => ({ index, fraction: share - distributionHundredths[index] }))
+    .sort((a, b) => b.fraction - a.fraction || a.index - b.index);
+  for (let index = 0; remainder > 0; index += 1, remainder -= 1) {
+    distributionHundredths[remainderOrder[index % remainderOrder.length].index] += 1;
+  }
 
   const stats: MarketStats = {
     market_id,
-    total_bets,
-    unique_bettors,
-    largest_bet_xlm,
-    average_bet_xlm,
-    total_pooled_xlm,
+    total_bets_count: bets.length,
+    total_volume_xlm: Number(totalStroops) / 10_000_000,
+    odds_a: odds.odds_a,
+    odds_b: odds.odds_b,
+    odds_draw: odds.odds_draw,
+    top_bettors,
+    betting_distribution: {
+      A: distributionHundredths[0] / 100,
+      B: distributionHundredths[1] / 100,
+      DRAW: distributionHundredths[2] / 100,
+    },
   };
 
   await cache.set(cacheKey, stats, 60);
@@ -561,13 +940,18 @@ export async function getMarketStats(market_id: string): Promise<MarketStats> {
  * Returns a portfolio summary for a Stellar address.
  *
  * active_bets:    bets in Open/Locked markets
- * past_bets:      bets in Resolved/Cancelled markets
+ * past_bets:      bets in Resolved markets
  * pending_claims: unclaimed winning bets in Resolved markets
  * Totals are computed in XLM (divide stroops by 10_000_000).
+ * Results are cached for 30 seconds.
  */
 export async function getPortfolioByAddress(
   bettor_address: string,
 ): Promise<Portfolio> {
+  const cacheKey = `portfolio:${bettor_address}`;
+  const cached = await cache.get<Portfolio>(cacheKey);
+  if (cached !== null) return cached;
+
   const bets = await db().findBetsByAddress(bettor_address);
   const marketIds = [...new Set(bets.map(b => b.market_id))];
   const markets = await Promise.all(marketIds.map(id => db().findMarketById(id)));
@@ -582,9 +966,9 @@ export async function getPortfolioByAddress(
     const status = market?.status;
     if (status === 'open' || status === 'locked') {
       active_bets.push(bet);
-    } else {
+    } else if (status === 'resolved') {
       past_bets.push(bet);
-      if (status === 'resolved' && !bet.claimed && market?.outcome === bet.side) {
+      if (!bet.claimed && market?.outcome === bet.side) {
         pending_claims.push(bet);
       }
     }
@@ -595,18 +979,79 @@ export async function getPortfolioByAddress(
     .filter(b => b.claimed && b.payout)
     .reduce((s, b) => s + Number(b.payout) / 10_000_000, 0);
   const total_lost_xlm = past_bets
-    .filter(b => !b.claimed && !pending_claims.includes(b))
+    .filter(b => marketMap.get(b.market_id)?.outcome !== b.side)
     .reduce((s, b) => s + Number(b.amount) / 10_000_000, 0);
 
-  return {
+  const portfolio: Portfolio = {
     address: bettor_address,
     active_bets,
     past_bets,
     total_staked_xlm,
     total_won_xlm,
     total_lost_xlm,
+    net_xlm: total_won_xlm - total_lost_xlm,
     pending_claims,
   };
+
+  await cache.set(cacheKey, portfolio, 30);
+  return portfolio;
+}
+
+/**
+ * Returns ROI and resolved-bet performance for an address.
+ * The result is cached for 60 seconds.
+ */
+export async function getPortfolioRoiByAddress(
+  bettor_address: string,
+): Promise<PortfolioRoi> {
+  const cacheKey = `portfolio:${bettor_address}:roi`;
+  const cached = await cache.get<PortfolioRoi>(cacheKey);
+  if (cached !== null) return cached;
+
+  const { rows } = await marketQuery(
+    `SELECT b.amount, b.payout, b.claimed, b.side,
+            m.status AS market_status, m.outcome, m.resolved_at, b.placed_at, b.id
+     FROM bets b
+     JOIN markets m ON b.market_id = m.market_id
+     WHERE b.bettor_address = $1
+     ORDER BY m.resolved_at DESC NULLS LAST, b.placed_at DESC, b.id DESC`,
+    [bettor_address],
+  );
+
+  const totalStaked = rows.reduce(
+    (total: number, bet: { amount: string }) => total + Number(bet.amount),
+    0,
+  );
+  const totalWon = rows.reduce(
+    (total: number, bet: { payout: string | null; claimed: boolean }) =>
+      total + (bet.claimed && bet.payout ? Number(bet.payout) : 0),
+    0,
+  );
+  const resolvedBets = rows.filter(
+    (bet: { market_status: string }) => bet.market_status === 'resolved',
+  );
+  const winCount = resolvedBets.filter(
+    (bet: { side: string; outcome: string | null }) => bet.side === bet.outcome,
+  ).length;
+
+  let streak = 0;
+  if (resolvedBets.length > 0) {
+    const firstBetWon = resolvedBets[0].side === resolvedBets[0].outcome;
+    for (const bet of resolvedBets) {
+      if ((bet.side === bet.outcome) !== firstBetWon) break;
+      streak += firstBetWon ? 1 : -1;
+    }
+  }
+
+  const result: PortfolioRoi = {
+    address: bettor_address,
+    roi: totalStaked === 0 ? 0 : Math.round(((totalWon - totalStaked) / totalStaked) * 10_000) / 100,
+    win_rate: resolvedBets.length === 0 ? 0 : Math.round((winCount / resolvedBets.length) * 10_000) / 100,
+    streak,
+  };
+
+  await cache.set(cacheKey, result, 60);
+  return result;
 }
 
 /**
@@ -692,11 +1137,19 @@ export async function getPlatformStats(): Promise<PlatformStats> {
     return stats;
   }
 
-  const marketsResult = await pool.query(
+  const marketsResult = await marketQuery(
     "SELECT COUNT(*) as total, SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END) as active, SUM(total_pool) as volume FROM markets"
-  );
+  ).catch((err) => {
+    if (err instanceof AppError) throw err;
+    logger.error({ err }, 'MarketService.getPlatformStats: markets query failed');
+    throw AppError.internalError('Failed to retrieve platform statistics', ERROR_CODES.DATABASE_ERROR);
+  });
 
-  const betsResult = await pool.query('SELECT COUNT(*) as total FROM bets');
+  const betsResult = await marketQuery('SELECT COUNT(*) as total FROM bets').catch((err) => {
+    if (err instanceof AppError) throw err;
+    logger.error({ err }, 'MarketService.getPlatformStats: bets query failed');
+    throw AppError.internalError('Failed to retrieve platform statistics', ERROR_CODES.DATABASE_ERROR);
+  });
 
   const { total: totalMarkets, active: activeMarkets, volume: totalPoolStroops } = marketsResult.rows[0];
   const { total: totalBets } = betsResult.rows[0];
@@ -710,6 +1163,65 @@ export async function getPlatformStats(): Promise<PlatformStats> {
 
   await cache.set(cacheKey, stats, 60);
   return stats;
+}
+
+const EMPTY_PLATFORM_MARKET_STATS: PlatformMarketStats = {
+  total_markets_count: 0,
+  total_volume_xlm: 0,
+  total_bets_count: 0,
+  live_markets_count: 0,
+  unique_bettors_count: 0,
+  platform_fees_collected_xlm: 0,
+};
+
+/**
+ * Returns all-time platform market statistics.
+ * Fees are counted for resolved markets with a winning pool; cancelled and
+ * no-contest markets do not collect a platform fee.
+ */
+export async function getPlatformMarketStats(): Promise<PlatformMarketStats> {
+  const cacheKey = 'platform:market-stats';
+  const cached = await cache.get<PlatformMarketStats>(cacheKey);
+  if (cached) return cached;
+
+  try {
+    const { rows } = await marketQuery(`
+      SELECT
+        (SELECT COUNT(*) FROM markets) AS total_markets_count,
+        (SELECT COALESCE(SUM(total_pool::numeric), 0) FROM markets) AS total_volume_stroops,
+        (SELECT COUNT(*) FROM bets) AS total_bets_count,
+        (SELECT COUNT(*) FROM markets WHERE status = 'open') AS live_markets_count,
+        (SELECT COUNT(DISTINCT bettor_address) FROM bets) AS unique_bettors_count,
+        (
+          SELECT COALESCE(SUM(TRUNC(total_pool::numeric * fee_bps / 10000)), 0)
+          FROM markets
+          WHERE status = 'resolved'
+            AND outcome <> 'no_contest'
+            AND CASE outcome
+              WHEN 'fighter_a' THEN pool_a::numeric > 0
+              WHEN 'fighter_b' THEN pool_b::numeric > 0
+              WHEN 'draw' THEN pool_draw::numeric > 0
+              ELSE FALSE
+            END
+        ) AS platform_fees_stroops
+    `);
+
+    const row = rows[0];
+    const stats: PlatformMarketStats = {
+      total_markets_count: Number(row.total_markets_count) || 0,
+      total_volume_xlm: (Number(row.total_volume_stroops) || 0) / 10_000_000,
+      total_bets_count: Number(row.total_bets_count) || 0,
+      live_markets_count: Number(row.live_markets_count) || 0,
+      unique_bettors_count: Number(row.unique_bettors_count) || 0,
+      platform_fees_collected_xlm: (Number(row.platform_fees_stroops) || 0) / 10_000_000,
+    };
+
+    await cache.set(cacheKey, stats, 600);
+    return stats;
+  } catch (err) {
+    logger.error({ err }, 'MarketService.getPlatformMarketStats: failed to retrieve statistics');
+    return EMPTY_PLATFORM_MARKET_STATS;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -730,7 +1242,13 @@ export async function bulkPauseMarkets(marketIds: string[]): Promise<BulkResult>
 
   for (const id of marketIds) {
     try {
-      const { rows } = await pool.query(
+      const market = await db().findMarketById(id);
+      if (!market) {
+        result.failed.push({ id, reason: 'Market not found' });
+        continue;
+      }
+      validateStatusTransition(market.status, 'locked');
+      const { rows } = await marketQuery(
         `UPDATE markets SET status = 'locked', updated_at = NOW()
          WHERE market_id = $1 AND status = 'open'
          RETURNING market_id`,
@@ -743,7 +1261,12 @@ export async function bulkPauseMarkets(marketIds: string[]): Promise<BulkResult>
         result.succeeded.push(id);
       }
     } catch (err) {
-      result.failed.push({ id, reason: err instanceof Error ? err.message : String(err) });
+      if (err instanceof AppError) {
+        result.failed.push({ id, reason: err.message });
+      } else {
+        logger.error({ err, id }, 'MarketService.bulkPauseMarkets: database query failed');
+        result.failed.push({ id, reason: 'Internal database error' });
+      }
     }
   }
 
@@ -757,13 +1280,13 @@ export async function bulkPauseMarkets(marketIds: string[]): Promise<BulkResult>
  */
 export async function bulkCancelMarkets(
   marketIds: string[],
-  reason: string,
+  _reason: string,
 ): Promise<BulkResult> {
   const result: BulkResult = { succeeded: [], failed: [] };
 
   for (const id of marketIds) {
     try {
-      const { rows } = await pool.query(
+      const { rows } = await marketQuery(
         `UPDATE markets SET status = 'cancelled', updated_at = NOW()
          WHERE market_id = $1 AND status IN ('open', 'locked')
          RETURNING market_id`,
@@ -777,7 +1300,7 @@ export async function bulkCancelMarkets(
       await invalidateMarketCache(id);
 
       // Enqueue notifications for all position holders
-      const bettors = await pool.query(
+      const bettors = await marketQuery(
         `SELECT DISTINCT bettor_address FROM bets WHERE market_id = $1`,
         [id],
       );
@@ -786,7 +1309,7 @@ export async function bulkCancelMarkets(
           .map((_: unknown, i: number) => `($${i * 4 + 1}, $${i * 4 + 2}, 'market_cancelled', 'pending', NOW())`)
           .join(', ');
         const params = bettors.rows.flatMap((r: { bettor_address: string }) => [r.bettor_address, id]);
-        await pool.query(
+        await marketQuery(
           `INSERT INTO notification_jobs (bettor_address, market_id, job_type, status, created_at) VALUES ${values}`,
           params,
         );
@@ -794,7 +1317,12 @@ export async function bulkCancelMarkets(
 
       result.succeeded.push(id);
     } catch (err) {
-      result.failed.push({ id, reason: err instanceof Error ? err.message : String(err) });
+      if (err instanceof AppError) {
+        result.failed.push({ id, reason: err.message });
+      } else {
+        logger.error({ err, id }, 'MarketService.bulkCancelMarkets: database query failed');
+        result.failed.push({ id, reason: 'Internal database error' });
+      }
     }
   }
 

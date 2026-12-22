@@ -4,15 +4,45 @@
 // ============================================================
 
 import type { Request, Response } from 'express';
-import { Keypair, nativeToScVal } from '@stellar/stellar-sdk';
+import { Address, Keypair, nativeToScVal } from '@stellar/stellar-sdk';
 import { AppError } from '../../utils/AppError';
 import * as StellarService from '../../services/StellarService';
 import * as BetService from '../../services/BetService';
 import * as OracleService from '../../oracle/OracleService';
-import { db, bulkPauseMarkets, bulkCancelMarkets } from '../../services/MarketService';
+import {
+  db,
+  bulkPauseMarkets,
+  bulkCancelMarkets,
+  updateMarketStatus,
+  invalidateMarketListCache,
+} from '../../services/MarketService';
 import { pool } from '../../config/db';
+import { auditLog } from '../../services/auditLog.service';
+import { enqueueWebhookEvent } from '../../services/webhookDelivery.service';
 
 const MAX_BULK = 50;
+
+async function writeMarketStatusAudit(
+  req: Request,
+  action: string,
+  marketIds: string[],
+  beforeStates: Array<{ market_id: string; status: string }>,
+): Promise<void> {
+  const { rows: afterStates } = await pool.query(
+    'SELECT market_id, status FROM markets WHERE market_id = ANY($1::text[])',
+    [marketIds],
+  );
+  const beforeById = new Map(beforeStates.map((market) => [market.market_id, market]));
+  const afterById = new Map(afterStates.map((market) => [market.market_id, market]));
+  const adminId = ((req as unknown as Record<string, unknown>).userId as string | undefined) ?? null;
+
+  for (const marketId of marketIds) {
+    const beforeState = beforeById.get(marketId);
+    const afterState = afterById.get(marketId);
+    if (!beforeState || !afterState) continue;
+    await auditLog.write({ adminId, action, targetId: marketId, beforeState, afterState });
+  }
+}
 
 export async function bulkPause(req: Request, res: Response): Promise<void> {
   const { marketIds } = req.body as { marketIds: string[] };
@@ -22,7 +52,13 @@ export async function bulkPause(req: Request, res: Response): Promise<void> {
   if (marketIds.length > MAX_BULK) {
     throw new AppError(400, `Maximum ${MAX_BULK} markets per request`);
   }
-  res.json(await bulkPauseMarkets(marketIds));
+  const { rows: beforeStates } = await pool.query(
+    'SELECT market_id, status FROM markets WHERE market_id = ANY($1::text[])',
+    [marketIds],
+  );
+  const result = await bulkPauseMarkets(marketIds);
+  await writeMarketStatusAudit(req, 'market_pause', marketIds, beforeStates);
+  res.json(result);
 }
 
 export async function bulkCancel(req: Request, res: Response): Promise<void> {
@@ -36,7 +72,13 @@ export async function bulkCancel(req: Request, res: Response): Promise<void> {
   if (!reason || typeof reason !== 'string') {
     throw new AppError(400, 'reason is required');
   }
-  res.json(await bulkCancelMarkets(marketIds, reason));
+  const { rows: beforeStates } = await pool.query(
+    'SELECT market_id, status FROM markets WHERE market_id = ANY($1::text[])',
+    [marketIds],
+  );
+  const result = await bulkCancelMarkets(marketIds, reason);
+  await writeMarketStatusAudit(req, 'market_cancel', marketIds, beforeStates);
+  res.json(result);
 }
 
 const VALID_OUTCOMES = ['fighter_a', 'fighter_b', 'draw', 'no_contest'] as const;
@@ -55,7 +97,7 @@ const VALID_OUTCOMES = ['fighter_a', 'fighter_b', 'draw', 'no_contest'] as const
  *   4. Call StellarService.invokeContract("dispute_market", [admin, reason])
  *   5. Insert dispute record with status 'open'
  *   6. Update market status to 'disputed'
- *   7. Respond 200 with { tx_hash, dispute }
+ *   7. Respond 200 with { tx_hash }
  */
 export async function flagDispute(
   req: Request,
@@ -93,23 +135,20 @@ export async function flagDispute(
   const txHash = await StellarService.invokeContract(
     market.contract_address,
     'dispute_market',
-    [nativeToScVal(adminAddress), nativeToScVal(reason)],
+    [Address.fromString(adminAddress).toScVal(), nativeToScVal(reason)],
   );
 
   // Insert dispute record
-  const disputeResult = await pool.query(
+  await pool.query(
     `INSERT INTO disputes (market_id, reason, status, raised_at)
      VALUES ($1, $2, 'open', NOW())
      RETURNING *`,
     [market_id, reason],
   );
 
-  await db().updateMarketStatus(market_id, 'disputed');
+  await updateMarketStatus(market_id, 'disputed');
 
-  res.status(201).json({
-    tx_hash: txHash,
-    dispute: disputeResult.rows[0],
-  });
+  res.status(200).json({ tx_hash: txHash });
 }
 
 /**
@@ -163,35 +202,58 @@ export async function investigateDispute(
 
 /**
  * POST /api/admin/resolve-dispute/:market_id
- * Body: { final_outcome: string }
+ * Body: { totp_code: string; outcome: FightOutcome }
  *
  * Phase 3 of the two-phase dispute flow.
  * Admin sets the final outcome for the disputed market.
  *
  * Steps:
  *   1. Require admin JWT (middleware)
- *   2. Validate final_outcome in request body
+ *   2. Validate TOTP and outcome in request body
  *   3. Validate market exists and is in 'disputed' status
  *   4. Validate dispute is in 'reviewing' status
  *   5. Build admin_signature from ADMIN_PRIVATE_KEY
- *   6. Call OracleService.raiseDispute() to broadcast on-chain
+ *   6. Call OracleService.adminOverrideResult() to broadcast on-chain
  *   7. Update dispute status to 'resolved' and set final_outcome
  *   8. Update market outcome and set status back to 'resolved'
- *   9. Return updated dispute and market
+ *   9. Log the admin action and return { tx_hash }
  */
 export async function resolveDispute(
   req: Request,
   res: Response,
 ): Promise<void> {
   const { market_id } = req.params;
-  const { final_outcome } = req.body;
+  const { totp_code, outcome } = req.body ?? {};
 
-  if (!final_outcome || typeof final_outcome !== 'string') {
-    throw new AppError(400, 'final_outcome is required');
+  if (typeof totp_code !== 'string' || !totp_code) {
+    throw new AppError(400, 'totp_code is required');
+  }
+  if (typeof outcome !== 'string' || !VALID_OUTCOMES.includes(outcome as typeof VALID_OUTCOMES[number])) {
+    throw new AppError(400, `outcome must be one of: ${VALID_OUTCOMES.join(', ')}`);
   }
 
-  if (!VALID_OUTCOMES.includes(final_outcome as typeof VALID_OUTCOMES[number])) {
-    throw new AppError(400, `final_outcome must be one of: ${VALID_OUTCOMES.join(', ')}`);
+  const adminId = ((req as unknown as Record<string, unknown>).userId as string | undefined) ?? null;
+  let totpSecret = process.env.ADMIN_TOTP_SECRET;
+  if (!totpSecret) {
+    if (!adminId) throw AppError.unauthorized('Admin TOTP is not configured');
+
+    const { rows } = await pool.query(
+      `SELECT two_factor_enabled, two_factor_secret
+       FROM users
+       WHERE id = $1 AND role = 'admin'`,
+      [adminId],
+    );
+    const adminUser = rows[0] as {
+      two_factor_enabled?: boolean;
+      two_factor_secret?: string | null;
+    } | undefined;
+    if (!adminUser?.two_factor_enabled || !adminUser.two_factor_secret) {
+      throw AppError.unauthorized('Admin TOTP is not configured');
+    }
+    totpSecret = decrypt(adminUser.two_factor_secret);
+  }
+  if (!verifyToken(totpSecret, totp_code)) {
+    throw AppError.unauthorized('Invalid or expired TOTP code');
   }
 
   const market = await db().findMarketById(market_id);
@@ -220,27 +282,53 @@ export async function resolveDispute(
     throw new AppError(500, 'ADMIN_PRIVATE_KEY is not configured on this server');
   }
   const adminKeypair = Keypair.fromSecret(adminPrivateKey);
-  const signaturePayload = Buffer.from(`${market_id}:${final_outcome}`, 'utf8');
+  const signaturePayload = Buffer.from(`${market_id}:${outcome}`, 'utf8');
   const admin_signature = Buffer.from(adminKeypair.sign(signaturePayload)).toString('hex');
 
   // Broadcast on-chain
-  const tx_hash = await OracleService.raiseDispute(
+  const tx_hash = await OracleService.adminOverrideResult(
     market.match_id,
-    final_outcome as OracleService.FightOutcome,
+    outcome as OracleService.FightOutcome,
     admin_signature,
   );
 
-  // Update dispute record to resolved
-  const disputeResult = await pool.query(
-    `UPDATE disputes
-     SET status = 'resolved', final_outcome = $1, resolved_at = NOW()
-     WHERE market_id = $2 AND status = 'reviewing'
-     RETURNING *`,
-    [final_outcome, market_id],
-  );
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const disputeResult = await client.query(
+      `UPDATE disputes
+       SET status = 'resolved', final_outcome = $1, resolved_at = NOW()
+       WHERE market_id = $2 AND status = 'reviewing'
+       RETURNING *`,
+      [outcome, market_id],
+    );
+    if (disputeResult.rowCount === 0) {
+      throw new AppError(500, 'Failed to update dispute record');
+    }
 
-  if (disputeResult.rowCount === 0) {
-    throw new AppError(500, 'Failed to update dispute record');
+    const marketResult = await client.query(
+      `UPDATE markets
+       SET outcome = $1, status = 'resolved', resolved_at = NOW(), updated_at = NOW()
+       WHERE market_id = $2
+       RETURNING resolved_at`,
+      [outcome, market_id],
+    );
+    if (marketResult.rows.length === 0) {
+      throw new AppError(404, `Market not found: ${market_id}`);
+    }
+    const resolvedAt = marketResult.rows[0].resolved_at as Date;
+    await enqueueWebhookEvent(client, 'market.resolved', tx_hash, {
+      id: tx_hash,
+      type: 'market.resolved',
+      created_at: resolvedAt.toISOString(),
+      data: { market_id, outcome },
+    });
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
   }
 
   // Update market outcome and set status back to resolved
@@ -250,14 +338,18 @@ export async function resolveDispute(
      WHERE market_id = $2`,
     [final_outcome, market_id],
   );
+  await invalidateMarketListCache();
 
   const updatedMarket = await db().findMarketById(market_id);
-
-  res.status(200).json({
-    tx_hash,
-    dispute: disputeResult.rows[0],
-    market: updatedMarket,
+  await auditLog.write({
+    adminId,
+    action: 'market_force_resolve',
+    targetId: market_id,
+    beforeState: { status: market.status, outcome: market.outcome },
+    afterState: updatedMarket ? { status: updatedMarket.status, outcome: updatedMarket.outcome } : null,
   });
+
+  res.status(200).json({ tx_hash });
 }
 
 /**
@@ -300,12 +392,20 @@ export async function cancelMarket(
   const txHash = await StellarService.invokeContract(
     market.contract_address,
     'cancel_market',
-    [nativeToScVal(adminAddress), nativeToScVal(reason)],
+    [Address.fromString(adminAddress).toScVal(), nativeToScVal(reason)],
   );
 
-  await db().updateMarketStatus(market_id, 'cancelled');
+  await updateMarketStatus(market_id, 'cancelled');
+  const adminId = ((req as unknown as Record<string, unknown>).userId as string | undefined) ?? null;
+  await auditLog.write({
+    adminId,
+    action: 'market_cancel',
+    targetId: market_id,
+    beforeState: { status: market.status },
+    afterState: { status: 'cancelled' },
+  });
 
-  res.json({ tx_hash: txHash });
+  res.status(200).json({ tx_hash: txHash });
 }
 
 /**

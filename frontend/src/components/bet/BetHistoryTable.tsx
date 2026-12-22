@@ -6,6 +6,8 @@
 
 import { useState, useMemo } from 'react';
 import type { Bet, Market } from '../../types';
+import { isPendingBet } from '../../types';
+import { formatXlmAmount } from '../../utils/xlmToStroops';
 
 type FilterTab = 'All' | 'Active' | 'Won' | 'Lost' | 'Pending Claim';
 type SortKey = 'placed_at' | 'amount_xlm';
@@ -14,7 +16,8 @@ type SortDir = 'asc' | 'desc';
 const PAGE_SIZE = 10;
 const TABS: FilterTab[] = ['All', 'Active', 'Won', 'Lost', 'Pending Claim'];
 
-function getBetStatus(bet: Bet): 'Active' | 'Won' | 'Lost' | 'Pending Claim' | 'Claimed' {
+function getBetStatus(bet: Bet): 'Pending' | 'Active' | 'Won' | 'Lost' | 'Pending Claim' | 'Claimed' {
+  if (isPendingBet(bet)) return 'Pending';
   if (bet.claimed) return 'Claimed';
   const payout = bet.payout !== null ? parseFloat(bet.payout) : null;
   if (payout === null) return 'Active';
@@ -50,7 +53,7 @@ export function BetHistoryTable({ bets, markets, onClaim, onRefund }: BetHistory
     return bets.filter((bet) => {
       if (tab === 'All') return true;
       const status = getBetStatus(bet);
-      if (tab === 'Active') return status === 'Active';
+      if (tab === 'Active') return status === 'Active' || status === 'Pending';
       if (tab === 'Won') return status === 'Claimed';
       if (tab === 'Lost') return status === 'Lost';
       if (tab === 'Pending Claim') return status === 'Pending Claim';
@@ -179,15 +182,16 @@ export function BetHistoryTable({ bets, markets, onClaim, onRefund }: BetHistory
 
                 const statusColor =
                   status === 'Claimed' ? 'text-green-400'
+                  : status === 'Pending' ? 'text-gray-400 animate-pulse'
                   : status === 'Pending Claim' ? 'text-amber-400'
                   : status === 'Lost' ? 'text-red-400'
                   : 'text-gray-400';
 
                 return (
-                  <tr key={bet.tx_hash} className="border-b border-gray-800/50">
+                  <tr key={bet.tx_hash || bet.id} className="border-b border-gray-800/50">
                     <td className="py-3 pr-4 text-xs whitespace-nowrap text-gray-300">{marketLabel}</td>
                     <td className="py-3 pr-4 whitespace-nowrap">{sideLabel}</td>
-                    <td className="py-3 pr-4 whitespace-nowrap">{bet.amount_xlm} XLM</td>
+                    <td className="py-3 pr-4 whitespace-nowrap">{formatXlmAmount(bet.amount_xlm)} XLM</td>
                     <td className="py-3 pr-4 whitespace-nowrap text-gray-400">{oddsVal}</td>
                     <td className={`py-3 pr-4 whitespace-nowrap text-xs font-medium ${statusColor}`}>
                       {status}
@@ -196,7 +200,7 @@ export function BetHistoryTable({ bets, markets, onClaim, onRefund }: BetHistory
                       {payout !== null && payout >= 0 ? `${payout.toFixed(2)} XLM` : '—'}
                     </td>
                     <td className="py-3 pr-4 whitespace-nowrap text-xs text-gray-500">
-                      {new Date(bet.placed_at).toLocaleDateString()}
+                      {bet.placed_at ? new Date(bet.placed_at).toLocaleDateString() : 'Pending'}
                     </td>
                     <td className="py-3 whitespace-nowrap">{action}</td>
                   </tr>

@@ -5,6 +5,8 @@ members = [
     "market_factory",
     "market",
 ]
+default-members = ["shared", "treasury", "market_factory", "market"]
+exclude = ["shared/fuzz"]
 resolver = "2"
 
 [workspace.package]
@@ -12,7 +14,7 @@ version = "0.1.0"
 edition = "2021"
 
 [workspace.dependencies]
-soroban-sdk = { version = "26.1.0" }
+soroban-sdk = { version = "22.0.0" }
 
 # Used by `cargo build --workspace` and `soroban contract build`
 [profile.release]

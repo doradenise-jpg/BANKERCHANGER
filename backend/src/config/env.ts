@@ -1,6 +1,14 @@
 import { z } from 'zod';
 import { logger } from '../utils/logger';
 
+export class ConfigurationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConfigurationError';
+    Object.setPrototypeOf(this, ConfigurationError.prototype);
+  }
+}
+
 const envSchema = z.object({
   DATABASE_URL: z.string().url('DATABASE_URL must be a valid URL'),
   REDIS_URL: z.string().url('REDIS_URL must be a valid URL'),
@@ -17,12 +25,25 @@ const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(3000),
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   JWT_SECRET: z.string().min(1).default('change-me-in-production'),
+  JWT_SECRET_SECONDARY: z.string().min(1).optional(),
+  // Per-token-type secrets (recommended for production). Each falls back to
+  // JWT_SECRET when unset, so a single compromised secret only affects the
+  // token type it was actually used for once these are configured distinctly.
+  JWT_ACCESS_SECRET: z.string().min(1).optional(),
+  JWT_ACCESS_SECRET_SECONDARY: z.string().min(1).optional(),
+  JWT_REFRESH_SECRET: z.string().min(1).optional(),
+  JWT_REFRESH_SECRET_SECONDARY: z.string().min(1).optional(),
+  JWT_TEMP_SECRET: z.string().min(1).optional(),
+  JWT_TEMP_SECRET_SECONDARY: z.string().min(1).optional(),
+  JWT_RESET_SECRET: z.string().min(1).optional(),
+  JWT_RESET_SECRET_SECONDARY: z.string().min(1).optional(),
   STELLAR_NETWORK: z.string().default('testnet'),
   HORIZON_URL: z.string().url().optional(),
   ORACLE_PUBLIC_KEY: z.string().optional(),
   ADMIN_PUBLIC_KEY: z.string().optional(),
+  TREASURY_CONTRACT_ADDRESS: z.string().optional(),
   ORACLE_API_KEY: z.string().optional(),
-  LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
+  LOG_LEVEL: z.enum(['trace', 'debug', 'info', 'warn', 'error', 'fatal', 'silent']).default('info'),
   ENABLE_SWAGGER: z.coerce.boolean().default(false),
   GENESIS_LEDGER: z.coerce.number().int().positive().default(100000),
   POLL_INTERVAL_MS: z.coerce.number().int().positive().default(5000),
@@ -33,6 +54,7 @@ const envSchema = z.object({
   DB_POOL_IDLE_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
   DB_POOL_CONNECTION_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
   ALLOWED_ORIGINS: z.string().default('http://localhost:3000'),
+  MAX_EXPORT_ROWS: z.coerce.number().int().positive().default(1000000),
 });
 
 export type Env = z.infer<typeof envSchema>;
@@ -42,6 +64,13 @@ let validatedEnv: Env | null = null;
 export function validateEnv(): Env {
   if (validatedEnv) return validatedEnv;
 
+  if (!process.env.JWT_SECRET) {
+    const message = process.env.NODE_ENV === 'production'
+      ? 'JWT_SECRET must be set in production and must be at least 32 bytes.'
+      : 'JWT_SECRET is required and must be at least 32 bytes.';
+    throw new ConfigurationError(message);
+  }
+
   const result = envSchema.safeParse(process.env);
 
   if (!result.success) {
@@ -49,13 +78,15 @@ export function validateEnv(): Env {
       const path = issue.path.join('.');
       return `${path}: ${issue.message}`;
     });
-    logger.error('Environment validation failed:');
-    errors.forEach(err => logger.error(`  - ${err}`));
-    process.exit(1);
+    logger.error({ errors }, 'Environment validation failed');
+    throw new ConfigurationError(`Environment validation failed: ${errors.join('; ')}`);
   }
 
   validatedEnv = result.data;
-  logger.info('Environment variables validated successfully');
+  logger.info(
+    { logLevel: validatedEnv.LOG_LEVEL, nodeEnv: validatedEnv.NODE_ENV },
+    'Environment variables validated successfully',
+  );
   return validatedEnv;
 }
 

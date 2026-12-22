@@ -1,10 +1,16 @@
 import { pool } from '../config/db';
+import { logger } from '../utils/logger';
 import {
   cronSessionsDeleted,
   cronResetTokensDeleted,
   cronNotificationsSoftDeleted,
   cronDistributionsArchived,
+  cronBlockchainEventsDeleted,
+  cronBetsArchived,
 } from './metrics.service';
+
+/** Rows older than this are eligible for cleanup, and only once processed. */
+const BLOCKCHAIN_EVENTS_RETENTION_INTERVAL = '90 days';
 
 // ---------------------------------------------------------------------------
 // DbAdapter interface — injected in tests, backed by pool in production
@@ -16,6 +22,10 @@ export interface CronDbAdapter {
   softDeleteOldNotifications(): Promise<number>;
   archiveFailedDistributions(): Promise<number>;
   writeAuditLog(action: string, details: Record<string, unknown>): Promise<void>;
+  /** Optional: not implemented by older adapters/test doubles. */
+  countOldBlockchainEvents?(): Promise<number>;
+  deleteOldBlockchainEvents?(): Promise<number>;
+  archiveOldBets?(): Promise<number>;
 }
 
 const defaultAdapter: CronDbAdapter = {
@@ -59,6 +69,72 @@ const defaultAdapter: CronDbAdapter = {
       `INSERT INTO admin_audit_log (action, details) VALUES ($1, $2)`,
       [action, JSON.stringify(details)],
     );
+  },
+
+  async countOldBlockchainEvents() {
+    const result = await pool.query(
+      `SELECT COUNT(*) AS count
+         FROM blockchain_events
+        WHERE processed = true
+          AND created_at < NOW() - INTERVAL '${BLOCKCHAIN_EVENTS_RETENTION_INTERVAL}'`,
+    );
+    return Number(result.rows[0]?.count ?? 0);
+  },
+
+  async deleteOldBlockchainEvents() {
+    const result = await pool.query(
+      `DELETE FROM blockchain_events
+        WHERE processed = true
+          AND created_at < NOW() - INTERVAL '${BLOCKCHAIN_EVENTS_RETENTION_INTERVAL}'`,
+    );
+    return result.rowCount ?? 0;
+  },
+
+  async archiveOldBets() {
+    const BATCH_SIZE = 1000;
+    let totalArchived = 0;
+
+    for (;;) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+
+        const inserted = await client.query(
+          `WITH batch AS (
+             SELECT *
+               FROM bets
+              WHERE COALESCE(settled_at, placed_at) < NOW() - INTERVAL '12 months'
+              ORDER BY COALESCE(settled_at, placed_at) ASC
+              LIMIT $1
+           ),
+           archived AS (
+             INSERT INTO bets_archive
+             SELECT * FROM batch
+             ON CONFLICT (tx_hash) DO NOTHING
+             RETURNING tx_hash
+           )
+           DELETE FROM bets
+            WHERE tx_hash IN (SELECT tx_hash FROM batch)`,
+          [BATCH_SIZE],
+        );
+
+        await client.query('COMMIT');
+
+        const deleted = inserted.rowCount ?? 0;
+        totalArchived += deleted;
+
+        if (deleted < BATCH_SIZE) {
+          break;
+        }
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+    }
+
+    return totalArchived;
   },
 };
 
@@ -105,5 +181,42 @@ export async function softDeleteOldNotifications(): Promise<number> {
 export async function archiveFailedDistributions(): Promise<number> {
   const count = await adapter.archiveFailedDistributions();
   cronDistributionsArchived.inc(count);
+  return count;
+}
+
+/**
+ * Deletes processed blockchain_events rows older than the retention window.
+ * Set DRY_RUN=true to log the count that WOULD be deleted without committing
+ * any changes, so an operator can audit the job before it runs for real.
+ */
+export async function cleanupOldBlockchainEvents(): Promise<number> {
+  const dryRun = process.env.DRY_RUN === 'true';
+
+  if (dryRun) {
+    const count = (await adapter.countOldBlockchainEvents?.()) ?? 0;
+    logger.info({ count, dryRun: true }, 'cleanupOldBlockchainEvents: dry-run, no rows deleted');
+    return count;
+  }
+
+  const count = (await adapter.deleteOldBlockchainEvents?.()) ?? 0;
+  cronBlockchainEventsDeleted.inc(count);
+  await adapter.writeAuditLog('blockchain_events_cleanup', {
+    deleted_blockchain_events: count,
+    run_at: new Date().toISOString(),
+  });
+  return count;
+}
+
+/**
+ * Moves settled bets older than 12 months from `bets` into `bets_archive`
+ * so the hot table stays small.
+ */
+export async function archiveOldBets(): Promise<number> {
+  const count = (await adapter.archiveOldBets?.()) ?? 0;
+  cronBetsArchived.inc(count);
+  await adapter.writeAuditLog('bets_archive', {
+    archived_bets: count,
+    run_at: new Date().toISOString(),
+  });
   return count;
 }

@@ -2,9 +2,13 @@ import { useState, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import { nativeToScVal, Address, xdr } from '@stellar/stellar-sdk';
 import type { TxStatus } from '../types';
-import type { CreateMarketParams } from '../services/wallet';
-import { buildContractTransaction, submitTransaction, NETWORK_PASSPHRASE } from '../../lib/stellar';
-import { getConnectedAddress } from '../services/wallet';
+import {
+  type CreateMarketParams,
+  buildContractTransaction,
+  submitTransaction,
+  getConnectedAddress,
+  signTransactionWithActiveWallet,
+} from '../services/wallet';
 import { xlmToStroops } from '../utils/xlmToStroops';
 
 export interface UseCreateMarketResult {
@@ -14,7 +18,32 @@ export interface UseCreateMarketResult {
   error: string | null;
 }
 
+/**
+ * Validates that scheduledAt is a valid ISO date string and represents a future time.
+ * @throws {Error} if date is invalid or not in the future
+ */
+function validateScheduledAt(scheduledAtStr: string): number {
+  // Attempt to parse the ISO date string
+  const date = new Date(scheduledAtStr);
+  
+  // Check if the date is valid (invalid dates are NaN, won't compare correctly)
+  if (isNaN(date.getTime())) {
+    throw new Error(`Invalid date format: "${scheduledAtStr}". Expected ISO 8601 format (e.g., "2025-02-15T14:30:00Z")`);
+  }
+  
+  // Check if the date is in the future
+  const now = Date.now();
+  if (date.getTime() <= now) {
+    throw new Error(`Scheduled time must be in the future. Got: ${scheduledAtStr} (${date.toISOString()})`);
+  }
+  
+  return date.getTime();
+}
+
 function buildArgs(params: CreateMarketParams): xdr.ScVal[] {
+  // Validate scheduledAt before building args (throws if invalid)
+  const scheduledAtMs = validateScheduledAt(params.scheduledAt);
+
   return [
     nativeToScVal(params.matchId, { type: 'string' }),
     nativeToScVal(params.fighterA, { type: 'string' }),
@@ -22,7 +51,7 @@ function buildArgs(params: CreateMarketParams): xdr.ScVal[] {
     nativeToScVal(params.weightClass, { type: 'string' }),
     nativeToScVal(params.venue, { type: 'string' }),
     nativeToScVal(params.titleFight, { type: 'bool' }),
-    nativeToScVal(BigInt(new Date(params.scheduledAt).getTime()), { type: 'u64' }),
+    nativeToScVal(BigInt(scheduledAtMs), { type: 'u64' }),
     nativeToScVal(xlmToStroops(params.minBetXlm), { type: 'i128' }),
     nativeToScVal(xlmToStroops(params.maxBetXlm), { type: 'i128' }),
     nativeToScVal(params.feeBps, { type: 'u32' }),
@@ -73,13 +102,8 @@ export function useCreateMarket(): UseCreateMarketResult {
         buildArgs(params),
       );
 
-      // 2. Sign with Freighter
-      const freighter = (window as any).freighter;
-      if (!freighter) throw new Error('Freighter not installed');
-
-      const { signedTxXdr } = await freighter.signTransaction(preparedXdr, {
-        networkPassphrase: NETWORK_PASSPHRASE,
-      });
+      // 2. Sign with the connected wallet
+      const signedTxXdr = await signTransactionWithActiveWallet(preparedXdr);
 
       // 3. Submit and poll
       const hash = await submitTransaction(signedTxXdr);

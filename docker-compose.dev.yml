@@ -1,0 +1,44 @@
+services:
+  backend:
+    command: npm run dev
+    environment:
+      NODE_OPTIONS: --inspect=0.0.0.0:9229
+    ports:
+      - "9229:9229"
+    volumes:
+      - ./backend/src:/app/src
+      - backend_node_modules:/app/node_modules
+
+  indexer:
+    command: npm run dev
+    environment:
+      NODE_OPTIONS: --inspect=0.0.0.0:9230
+    ports:
+      - "9230:9230"
+    volumes:
+      - ./indexer/src:/app/src
+      - indexer_node_modules:/app/node_modules
+
+  frontend:
+    command: npm run dev
+    environment:
+      NODE_ENV: development
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend:/app
+      - frontend_node_modules:/app/node_modules
+
+volumes:
+  backend_node_modules:
+  indexer_node_modules:
+  frontend_node_modules:
+
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up
+#
+# This override file enables local development with hot-reload:
+#   - backend:  source mounted from ./backend/src, runs in watch mode, inspector on port 9229
+#   - indexer:  source mounted from ./indexer/src, runs in watch mode, inspector on port 9230
+#   - frontend: source mounted from ./frontend, runs `next dev`, exposed on port 3000
+# Named volumes preserve each service's node_modules so host bind mounts do not shadow them.

@@ -170,6 +170,8 @@ log('error', 'Poll failed, scheduling retry', {
 {
   "success": true,
   "status": "healthy",
+  "lastLedger": 12345,
+  "cursorAge": 250,
   "poller": {
     "isRunning": true,
     "consecutiveFailures": 0,
@@ -178,6 +180,17 @@ log('error', 'Poll failed, scheduling retry', {
     "lastSuccessfulPollAt": "2026-06-29T20:51:46.123Z",
     "eventsProcessed": 1245
   }
+}
+```
+
+**Response (initial sync):**
+```json
+{
+  "success": false,
+  "status": "starting",
+  "lastLedger": null,
+  "cursorAge": null,
+  "poller": { ... }
 }
 ```
 
@@ -207,8 +220,8 @@ log('error', 'Poll failed, scheduling retry', {
 ```
 
 **HTTP Status Codes:**
-- `200 OK` – Poller running, can index events
-- `503 Service Unavailable` – Poller stopped, data loss risk
+- `200 OK` – Poller running and at least one ledger has been processed
+- `503 Service Unavailable` – Initial sync has not processed a ledger yet, or the poller is stopped
 
 ## Configuration
 

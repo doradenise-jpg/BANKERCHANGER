@@ -32,6 +32,13 @@ export const dbQueryDuration = new Histogram({
   buckets: [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5],
 });
 
+/** Gauge tracking database connection pool size, labeled by state (total, idle, waiting). */
+export const dbConnections = new Gauge({
+  name: 'db_connections',
+  help: 'Number of database connections in the pool by state',
+  labelNames: ['state'] as const,
+});
+
 // ── Redis / Cache Metrics ─────────────────────────────────────────────────────
 
 /** Counter tracking Redis cache hits. */
@@ -44,6 +51,7 @@ export const cacheHitsTotal = new Counter({
 export const cacheMissesTotal = new Counter({
   name: 'cache_misses_total',
   help: 'Total number of Redis cache misses',
+  labelNames: ['reason'] as const,
 });
 
 // ── WebSocket Metrics ─────────────────────────────────────────────────────────
@@ -74,6 +82,32 @@ export const cronNotificationsSoftDeleted = new Counter({
 export const cronDistributionsArchived = new Counter({
   name: 'cron_distributions_archived_total',
   help: 'Total failed distributions rows archived by cleanup cron',
+});
+
+export const cronBlockchainEventsDeleted = new Counter({
+  name: 'cron_blockchain_events_deleted_total',
+  help: 'Total processed blockchain_events rows deleted by cleanup cron',
+});
+
+// ── Indexer Gap Recovery Metrics (Issue #673) ─────────────────────────────────
+
+export const indexerGapBackfillTotal = new Counter({
+  name: 'indexer_gap_backfill_total',
+  help: 'Total missing ledgers backfilled during gap recovery',
+});
+
+// ── Indexer Metrics ───────────────────────────────────────────────────────────
+
+/** Counter tracking total ledgers processed by the indexer. */
+export const indexerLedgersProcessedTotal = new Counter({
+  name: 'indexer_ledgers_processed_total',
+  help: 'Total number of ledgers processed by the indexer',
+});
+
+/** Gauge tracking the indexer lag in ledgers (latest network ledger minus last processed ledger). */
+export const indexerLedgerLag = new Gauge({
+  name: 'indexer_ledger_lag',
+  help: 'Number of ledgers the indexer is behind the network tip',
 });
 
 export { register };

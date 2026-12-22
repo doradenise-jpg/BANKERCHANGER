@@ -13,29 +13,55 @@ import { ScheduledTimeDisplay } from '../ui/ScheduledTimeDisplay';
 
 interface MarketCardProps {
   market: Market;
+  isNew?: boolean;
 }
 
-export function MarketCard({ market }: MarketCardProps): JSX.Element {
+export function MarketCard({ market, isNew = false }: MarketCardProps): JSX.Element {
   const totalXlm = Math.floor(parseInt(market.total_pool, 10) / 1e7).toLocaleString();
+  const betCount = (market as any).bet_count ? Number((market as any).bet_count).toLocaleString() : '0';
 
   return (
-    <Link
-      href={`/markets/${market.market_id}`}
-      className="block bg-gray-900 rounded-xl p-4 hover:bg-gray-800 transition-colors space-y-3"
-    >
+    <div className="relative block bg-gray-900 rounded-xl p-4 hover:bg-gray-800 transition-colors space-y-3">
+      {/* Whole-card link. Sits under the fighter links (relative z-10), which cannot be nested inside an <a>. */}
+      <Link
+        href={`/markets/${market.market_id}`}
+        className="absolute inset-0 rounded-xl"
+        aria-label={`${market.fighter_a} vs ${market.fighter_b}`}
+      />
+
       {/* Fighters */}
       <div className="flex items-center justify-between gap-2 min-w-0">
-        <span className="font-bold text-white text-sm truncate">{market.fighter_a}</span>
+        <Link
+          href={`/fighters/${encodeURIComponent(market.fighter_a)}`}
+          className="relative z-10 font-bold text-white text-sm truncate hover:underline"
+        >
+          {market.fighter_a}
+        </Link>
         <span className="text-gray-500 text-xs shrink-0">vs</span>
-        <span className="font-bold text-white text-sm truncate text-right">{market.fighter_b}</span>
+        <Link
+          href={`/fighters/${encodeURIComponent(market.fighter_b)}`}
+          className="relative z-10 font-bold text-white text-sm truncate text-right hover:underline"
+        >
+          {market.fighter_b}
+        </Link>
       </div>
 
       {/* Badges */}
       <div className="flex flex-wrap items-center gap-2">
         <MarketStatusBadge status={market.status} />
+        {isNew && (
+          <span className="text-xs text-green-300 bg-green-400/10 px-2 py-0.5 rounded-full">
+            New!
+          </span>
+        )}
         <span className="text-xs text-gray-400 bg-gray-800 px-2 py-0.5 rounded-full">{market.weight_class}</span>
         {market.title_fight && (
           <span className="text-xs text-amber-400 bg-amber-400/10 px-2 py-0.5 rounded-full">🏆 Title Fight</span>
+        )}
+        {(BigInt(market.total_pool || '0') === 0n || parseInt(market.total_pool, 10) === 0) && (
+          <span className="text-xs text-amber-300 bg-amber-400/10 px-2 py-0.5 rounded-full" data-testid="no-bets-badge">
+            No bets yet
+          </span>
         )}
       </div>
 
@@ -54,8 +80,11 @@ export function MarketCard({ market }: MarketCardProps): JSX.Element {
           <ScheduledTimeDisplay scheduledAt={market.scheduled_at} />
           <CountdownTimer targetDate={market.scheduled_at} label="Starts in" />
         </div>
-        <span className="text-right">{totalXlm} XLM pooled</span>
+        <div className="flex flex-col items-end gap-1">
+          <span className="text-right">{totalXlm} XLM pooled</span>
+          <span className="text-right">🥊 {betCount} bets</span>
+        </div>
       </div>
-    </Link>
+    </div>
   );
 }

@@ -7,6 +7,7 @@
 import { useState, useRef, useEffect } from 'react';
 import { useWallet } from '../../hooks/useWallet';
 import { stellarExplorerUrl } from '../../services/wallet';
+import { WalletInstallGuide } from '../ui/WalletInstallGuide';
 
 /** Freighter SVG logo mark (monochrome, 16 px) */
 function FreighterIcon(): JSX.Element {
@@ -42,6 +43,7 @@ export function WalletButton(): JSX.Element {
   const [showWalletPicker, setShowWalletPicker] = useState(false);
   const [copied, setCopied] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     const onMouse = (e: MouseEvent) => {
@@ -52,8 +54,11 @@ export function WalletButton(): JSX.Element {
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        const wasOpen = open || showWalletPicker;
         setOpen(false);
         setShowWalletPicker(false);
+        // Return focus to the trigger so keyboard users are not stranded.
+        if (wasOpen) triggerRef.current?.focus();
       }
     };
     document.addEventListener('mousedown', onMouse);
@@ -62,19 +67,17 @@ export function WalletButton(): JSX.Element {
       document.removeEventListener('mousedown', onMouse);
       document.removeEventListener('keydown', onKey);
     };
-  }, []);
+  }, [open, showWalletPicker]);
 
-  // Determine whether we should show the wallet picker modal.
-  // Show picker when more than one wallet is installed so the user can choose.
   const bothInstalled = availableWallets.freighter && availableWallets.albedo;
-  const noneInstalled = !availableWallets.freighter && !availableWallets.albedo;
+  const freighterMissing = !availableWallets.freighter;
 
   function handleConnectClick() {
-    if (bothInstalled) {
-      // Let the user pick which wallet to connect
+    if (freighterMissing || bothInstalled) {
+      // Show modal to offer Freighter install or Albedo fallback
       setShowWalletPicker(true);
     } else {
-      // Only one (or zero) wallets present — fall back to auto-detect
+      // Freighter is present and user clicked connect
       connect();
     }
   }
@@ -82,11 +85,18 @@ export function WalletButton(): JSX.Element {
   if (!isConnected) {
     return (
       <div className="relative" ref={ref}>
+        {/* Live region announces connection state changes to screen readers */}
+        <span role="status" aria-live="polite" className="sr-only">
+          {isConnecting ? 'Connecting wallet, please wait' : ''}
+        </span>
         <button
+          ref={triggerRef}
+          type="button"
           onClick={handleConnectClick}
           disabled={isConnecting}
-          aria-label="Connect wallet"
-          className="min-h-[44px] px-4 rounded-lg bg-amber-500 hover:bg-amber-400 font-semibold text-black text-sm disabled:opacity-50"
+          aria-label={isConnecting ? 'Connecting wallet, please wait' : 'Connect wallet'}
+          aria-busy={isConnecting}
+          className="min-h-[44px] px-4 rounded-lg bg-amber-500 hover:bg-amber-400 font-semibold text-black text-sm disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-gray-950 focus-visible:ring-amber-300"
         >
           {isConnecting ? (
             <span className="flex items-center gap-2">
@@ -113,52 +123,47 @@ export function WalletButton(): JSX.Element {
             role="dialog"
             aria-modal="true"
             aria-label="Select a wallet to connect"
-            className="absolute left-0 mt-2 w-56 bg-gray-900 border border-gray-700 rounded-xl shadow-xl z-50 overflow-hidden"
+            className="absolute left-0 mt-2 w-72 bg-gray-900 border border-gray-700 rounded-xl shadow-xl z-50 overflow-hidden"
           >
-            <p className="px-4 pt-3 pb-1 text-xs text-gray-400 font-medium uppercase tracking-wide">
-              Choose wallet
-            </p>
-
-            {availableWallets.freighter && (
-              <button
-                aria-label="Connect Freighter wallet"
-                onClick={() => { setShowWalletPicker(false); connectByType('freighter'); }}
-                className="w-full min-h-[44px] px-4 text-left text-sm text-gray-200 hover:bg-gray-800 flex items-center gap-3"
-              >
-                <FreighterIcon />
-                Freighter
-              </button>
+            {freighterMissing && (
+              <div className="p-4 border-b border-gray-800 bg-gray-900/90">
+                <WalletInstallGuide />
+              </div>
             )}
 
-            {availableWallets.albedo && (
+            <div className="p-2">
+              <p className="px-2 py-1 text-xs text-gray-400 font-medium uppercase tracking-wide">
+                {freighterMissing ? 'Or connect with:' : 'Choose wallet'}
+              </p>
+
+              {availableWallets.freighter && (
+                <button
+                  type="button"
+                  aria-label="Connect Freighter wallet"
+                  onClick={() => { setShowWalletPicker(false); connectByType('freighter'); }}
+                  className="w-full min-h-[44px] px-3 text-left text-sm text-gray-200 hover:bg-gray-800 rounded-lg flex items-center gap-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-amber-300"
+                >
+                  <FreighterIcon />
+                  Freighter
+                </button>
+              )}
+
               <button
+                type="button"
                 aria-label="Connect Albedo wallet"
                 onClick={() => { setShowWalletPicker(false); connectByType('albedo'); }}
-                className="w-full min-h-[44px] px-4 text-left text-sm text-gray-200 hover:bg-gray-800 flex items-center gap-3"
+                className="w-full min-h-[44px] px-3 text-left text-sm text-gray-200 hover:bg-gray-800 rounded-lg flex items-center gap-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-amber-300"
               >
                 <AlbedoIcon />
                 Albedo
               </button>
-            )}
-
-            {noneInstalled && (
-              <p className="px-4 py-3 text-xs text-gray-400">
-                No wallet extension found.{' '}
-                <a
-                  href="https://freighter.app"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-amber-400 underline"
-                >
-                  Install Freighter
-                </a>
-              </p>
-            )}
+            </div>
 
             <button
+              type="button"
               aria-label="Cancel wallet selection"
               onClick={() => setShowWalletPicker(false)}
-              className="w-full min-h-[44px] px-4 text-left text-xs text-gray-500 hover:bg-gray-800 border-t border-gray-800"
+              className="w-full min-h-[40px] px-4 text-center text-xs text-gray-300 hover:bg-gray-800 border-t border-gray-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-amber-300"
             >
               Cancel
             </button>
@@ -178,22 +183,29 @@ export function WalletButton(): JSX.Element {
 
   return (
     <div className="relative" ref={ref}>
+      {/* Live region announces copy confirmation and connection state */}
+      <span role="status" aria-live="polite" className="sr-only">
+        {copied ? 'Address copied to clipboard' : ''}
+      </span>
       <button
+        ref={triggerRef}
+        type="button"
         onClick={() => setOpen((o) => !o)}
-        aria-label={`Wallet menu for ${address ?? 'connected wallet'}`}
+        aria-label={`Wallet menu for ${address ?? 'connected wallet'}, balance ${balance != null ? `${balance.toFixed(2)} XLM` : 'unavailable'}`}
         aria-expanded={open}
         aria-haspopup="menu"
-        className="min-h-[44px] px-3 rounded-lg bg-gray-800 hover:bg-gray-700 text-sm text-white flex items-center gap-2"
+        className="min-h-[44px] px-3 rounded-lg bg-gray-800 hover:bg-gray-700 text-sm text-white flex items-center gap-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-gray-950 focus-visible:ring-amber-300"
       >
         <span className="font-mono">{short}</span>
-        {balance != null && <span className="text-gray-400 text-xs">{balance.toFixed(2)} XLM</span>}
+        {balance != null && <span className="text-gray-300 text-xs">{balance.toFixed(2)} XLM</span>}
       </button>
       {open && (
         <div role="menu" className="absolute right-0 mt-1 w-48 bg-gray-900 border border-gray-700 rounded-lg shadow-lg z-50 overflow-hidden">
           <button
+            type="button"
             role="menuitem"
             onClick={handleCopy}
-            className="w-full min-h-[44px] px-4 text-left text-sm text-gray-300 hover:bg-gray-800"
+            className="w-full min-h-[44px] px-4 text-left text-sm text-gray-300 hover:bg-gray-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-amber-300"
           >
             {copied ? 'Copied!' : 'Copy Address'}
           </button>
@@ -203,14 +215,16 @@ export function WalletButton(): JSX.Element {
             target="_blank"
             rel="noopener noreferrer"
             onClick={() => setOpen(false)}
-            className="flex items-center min-h-[44px] px-4 text-sm text-gray-300 hover:bg-gray-800"
+            className="flex items-center min-h-[44px] px-4 text-sm text-gray-300 hover:bg-gray-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-amber-300"
           >
             View on Explorer
+            <span className="sr-only"> (opens in a new tab)</span>
           </a>
           <button
+            type="button"
             role="menuitem"
             onClick={() => { disconnect(); setOpen(false); }}
-            className="w-full min-h-[44px] px-4 text-left text-sm text-red-400 hover:bg-gray-800"
+            className="w-full min-h-[44px] px-4 text-left text-sm text-red-400 hover:bg-gray-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-amber-300"
           >
             Disconnect
           </button>

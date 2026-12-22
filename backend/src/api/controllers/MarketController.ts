@@ -8,9 +8,10 @@ import { z } from 'zod';
 import { StrKey } from '@stellar/stellar-sdk';
 import { AppError } from '../../utils/AppError';
 import { ERROR_CODES } from '../../constants/errorCodes';
-import { validateQuery } from '../middleware/validate';
+import { validateQuery } from '../../middleware/validation.middleware';
 import * as MarketService from '../../services/MarketService';
 import * as OracleService from '../../oracle/OracleService';
+import { logger } from '../../utils/logger';
 
 // ---------------------------------------------------------------------------
 // Issue #18 — listMarkets
@@ -39,7 +40,9 @@ const VALID_WEIGHT_CLASSES = [
 
 const listMarketsQuerySchema = z.object({
   status: z
-    .enum(VALID_STATUSES)
+    .enum(VALID_STATUSES, {
+      errorMap: () => ({ message: `status must be one of: ${VALID_STATUSES.join(', ')}` }),
+    })
     .optional(),
   weight_class: z
     .enum(VALID_WEIGHT_CLASSES)
@@ -47,7 +50,7 @@ const listMarketsQuerySchema = z.object({
   fighter: z.string().min(1).optional(),
   dateFrom: z.coerce.date().optional(),
   dateTo: z.coerce.date().optional(),
-  sort: z.enum(['date_asc', 'date_desc', 'pool_desc']).default('date_desc'),
+  sort: z.enum(['date_asc', 'date_desc', 'pool_desc']).default('date_asc'),
   page: z.coerce.number().int().min(1, { message: 'page must be an integer ≥ 1' }).default(1),
   limit: z.coerce
     .number()
@@ -65,17 +68,35 @@ export const listMarketsValidation = validateQuery(listMarketsQuerySchema);
  *
  * Returns paginated market list.
  * Validates query params with Zod before passing to MarketService.
- * Responds 400 on invalid params, 200 with { markets, total, page, limit }.
+ * Responds 400 on invalid params, 200 with { markets, total, hasNextPage, page, limit }.
  */
 export async function listMarkets(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const parsed = listMarketsQuerySchema.parse(req.query);
     const { status, weight_class, fighter, dateFrom, dateTo, sort, page, limit } = parsed;
-    const { markets, total } = await MarketService.getMarkets(
+    const { markets, total, hasNextPage } = await MarketService.getMarkets(
       { status, weight_class, fighter, dateFrom, dateTo, sort },
       { page, limit },
     );
-    res.status(200).json({ markets, total, page, limit });
+    res.status(200).json({ markets, total, hasNextPage, page, limit });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * GET /api/recent-markets
+ *
+ * Returns summary information for the ten most recently created markets.
+ */
+export async function getRecentMarkets(
+  _req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const markets = await MarketService.getRecentMarkets();
+    res.status(200).json(markets);
   } catch (err) {
     next(err);
   }
@@ -94,50 +115,90 @@ export async function getMarket(
 ): Promise<void> {
   try {
     const { market_id } = req.params;
-    if (!/^\d+$/.test(market_id)) {
-      throw AppError.badRequest(
-        'marketId must be a valid numeric string',
-        ERROR_CODES.INVALID_MARKET_ID
-      );
-    }
     const market = await MarketService.getMarketById(market_id);
-    res.status(200).json(market);
+    const userId = (req as unknown as Record<string, unknown>).userId;
+    const is_favorited =
+      typeof userId === 'string'
+        ? await MarketService.isMarketFavorited(userId, market_id)
+        : false;
+    res.status(200).json({ ...market, is_favorited });
+  } catch (err) {
+    if (err instanceof AppError && err.statusCode === 404) {
+      res.status(404).json({ error: 'Market not found' });
+      return;
+    }
+    next(err);
+  }
+}
+
+export async function favoriteMarket(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const { market_id } = req.params;
+    const userId = (req as unknown as Record<string, unknown>).userId as string;
+    await MarketService.favoriteMarket(userId, market_id);
+    res.status(200).json({ market_id, is_favorited: true });
   } catch (err) {
     next(err);
   }
 }
 
-const marketBetsQuerySchema = z.object({
-  address: z
-    .string()
-    .refine((v) => StrKey.isValidEd25519PublicKey(v), {
-      message: 'Invalid Stellar address format',
-    })
-    .optional(),
-});
+export async function unfavoriteMarket(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const { market_id } = req.params;
+    const userId = (req as unknown as Record<string, unknown>).userId as string;
+    await MarketService.unfavoriteMarket(userId, market_id);
+    res.status(200).json({ market_id, is_favorited: false });
+  } catch (err) {
+    next(err);
+  }
+}
 
 /**
  * GET /api/markets/:market_id/bets
  * Query params: address (optional — filter to one bettor)
  *
  * Returns all bets for a market.
- * Responds 404 if market not found, 200 with Bet[].
+ * Returns an empty array when the market has no bets, and responds 400 for an
+ * invalid Stellar address.
  */
-export const getMarketBetsValidation = validateQuery(marketBetsQuerySchema);
-
 export async function getMarketBets(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { market_id } = req.params;
-    const { address } = req.query;
+    const address = req.query.address;
 
     if (address !== undefined) {
       if (typeof address !== 'string' || !StrKey.isValidEd25519PublicKey(address)) {
-        throw AppError.badRequest('Invalid Stellar address format');
+        res.status(400).json({ error: 'Invalid Stellar address format' });
+        return;
       }
     }
 
-    const bets = await MarketService.getBetsByMarket(market_id, address as string | undefined);
-    res.json(bets);
+    const bets = await MarketService.getBetsByMarket(market_id, address);
+    res.status(200).json(bets);
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * GET /api/markets/:market_id/odds-history
+ *
+ * Returns the chronological odds movement for a market, one point per bet.
+ * Responds 200 with an empty array when no bets carry an odds snapshot.
+ */
+export async function getOddsHistory(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { market_id } = req.params;
+    const history = await MarketService.getOddsHistory(market_id);
+    res.status(200).json(history);
   } catch (err) {
     next(err);
   }
@@ -146,8 +207,8 @@ export async function getMarketBets(req: Request, res: Response, next: NextFunct
 /**
  * GET /api/markets/:market_id/stats
  *
- * Returns aggregate market statistics.
- * Responds 404 if market not found, 200 with MarketStats.
+ * Returns market volume, live odds, top bettors, and betting distribution.
+ * Statistics are cached for 60 seconds.
  */
 export async function getMarketStats(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
@@ -199,6 +260,26 @@ export async function getMarketOdds(
 }
 
 /**
+ * GET /api/markets/:market_id/live-odds
+ *
+ * Returns uncached odds computed from the current market pools.
+ */
+export async function getLiveMarketOdds(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const { market_id } = req.params;
+    const odds = await MarketService.getLiveMarketOdds(market_id);
+    res.status(200).json(odds);
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
  * GET /api/markets/:market_id/odds/stream
  *
  * Server-Sent Events stream of live parimutuel odds for a market.
@@ -233,175 +314,22 @@ export async function streamMarketOdds(
     }
   };
 
-  const done = await push();
-  if (done) { res.end(); return; }
+  const shouldClose = await push();
+  if (shouldClose) {
+    res.end();
+    return;
+  }
 
   const timer = setInterval(async () => {
-    const finished = await push();
-    if (finished) { clearInterval(timer); res.end(); }
+    const done = await push();
+    if (done) {
+      clearInterval(timer);
+      res.end();
+    }
   }, INTERVAL_MS);
 
-  req.on('close', () => clearInterval(timer));
-}
-
-const simulateQuerySchema = z.object({
-  amount: z.coerce.number().positive({ message: 'amount must be a positive number' }),
-  outcome: z.enum(MARKET_ODDS_OUTCOMES),
-});
-
-/**
- * GET /api/markets/:market_id/simulate
- * Query params: amount (stroops, positive number), outcome (fighter_a | fighter_b | draw)
- *
- * Returns the projected payout for a hypothetical bet using parimutuel formula.
- * Responds 200 with { amount, formatted_xlm }.
- */
-export const simulatePayoutValidation = validateQuery(simulateQuerySchema);
-
-export async function simulatePayout(
-  req: Request,
-  res: Response,
-  next: NextFunction,
-): Promise<void> {
-  try {
-    const { market_id } = req.params;
-    const { amount, outcome } = req.query as unknown as { amount: number; outcome: 'fighter_a' | 'fighter_b' | 'draw' };
-
-    const payout = await MarketService.simulateProjectedPayout(
-      market_id,
-      String(amount),
-      outcome,
-    );
-    res.status(200).json(payout);
-  } catch (err) {
-    if (err instanceof AppError && err.statusCode === 404) {
-      return next(err);
-    }
-    next(err);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Issue #22 — getPortfolio
-// ---------------------------------------------------------------------------
-
-const portfolioAddressSchema = z.object({
-  address: z
-    .string()
-    .refine((v) => StrKey.isValidEd25519PublicKey(v), {
-      message: 'Invalid Stellar address format — must be a valid G... public key',
-    }),
-});
-
-/**
- * GET /api/portfolio/:address
- *
- * Returns a Portfolio summary for the given Stellar address.
- * - Responds 200 with Portfolio object (zeros for unknown addresses, never 404)
- * - Responds 400 if address format is invalid
- */
-export async function getPortfolio(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try {
-    const parseResult = portfolioAddressSchema.safeParse({ address: req.params.address });
-    if (!parseResult.success) {
-      const errors = parseResult.error.issues.map((e) => ({
-        field: e.path.join('.'),
-        message: e.message,
-      }));
-      res.status(400).json({ errors });
-      return;
-    }
-
-    const { address } = parseResult.data;
-
-    const portfolio = await MarketService.getPortfolioByAddress(address);
-    res.status(200).json(portfolio);
-  } catch (err) {
-    next(err);
-  }
-}
-
-/**
- * GET /api/bets/:bettor_address
- *
- * Returns all bets placed by a given Stellar address across all markets.
- * Returns an empty array (never 404) when the address has no bets.
- * Responds 400 on invalid address format.
- */
-export async function getBetsByAddress(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try {
-    const { bettor_address } = req.params;
-
-    if (!StrKey.isValidEd25519PublicKey(bettor_address)) {
-      throw AppError.badRequest('Invalid Stellar address format — must be a valid G... public key');
-    }
-
-    const bets = await MarketService.getBetsByAddress(bettor_address);
-    res.status(200).json(bets);
-  } catch (err) {
-    next(err);
-  }
-}
-
-/**
- * GET /api/stats
- *
- * Returns aggregate platform statistics for the home page banner.
- * Cached for 60 seconds.
- * Responds 200 with { totalMarkets, activeMarkets, totalVolume, totalBets }.
- */
-export async function getPlatformStats(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try {
-    const stats = await MarketService.getPlatformStats();
-    res.status(200).json(stats);
-  } catch (err) {
-    next(err);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Issue #745 — resolveMarket (admin)
-// ---------------------------------------------------------------------------
-
-const VALID_RESOLVE_OUTCOMES = ['fighter_a', 'fighter_b', 'draw', 'no_contest'] as const;
-
-const resolveMarketBodySchema = z.object({
-  winning_outcome: z.enum(VALID_RESOLVE_OUTCOMES),
-});
-
-/**
- * POST /api/markets/:market_id/resolve
- * Protected by requireAdminJwt middleware.
- *
- * Resolves a market with the given winning_outcome.
- * Returns 409 if market is already resolved.
- * Returns 200 with updated market on success.
- */
-export async function resolveMarket(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try {
-    const { market_id } = req.params;
-
-    const parsed = resolveMarketBodySchema.safeParse(req.body);
-    if (!parsed.success) {
-      const errors = parsed.error.issues.map((e) => ({ field: e.path.join('.'), message: e.message }));
-      res.status(400).json({ errors });
-      return;
-    }
-
-    const { winning_outcome } = parsed.data;
-
-    const market = await MarketService.db().findMarketById(market_id);
-    if (!market) throw AppError.notFound(
-      `Market not found: ${market_id}`,
-      ERROR_CODES.MARKET_NOT_FOUND
-    );
-
-    if (market.status === 'resolved') {
-      res.status(409).json({ error: 'Market is already resolved' });
-      return;
-    }
-
     await OracleService.submitFightResult(market.match_id, winning_outcome);
+    await MarketService.invalidateMarketListCache();
 
     const updated = await MarketService.db().findMarketById(market_id);
     res.status(200).json(updated);

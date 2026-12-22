@@ -10,7 +10,7 @@ import {
   beforeEach,
   vi,
 } from 'vitest';
-import request from 'supertest';
+import request from '../helpers/openapi-test-request';
 import app from '../../src/index.js';
 import { MarketStatus, TradeType, TradeStatus } from '@prisma/client';
 import { ammService } from '../../src/services/blockchain/amm.js';

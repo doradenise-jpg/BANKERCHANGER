@@ -5,7 +5,219 @@
 // Contributors: implement every function marked TODO.
 // ============================================================
 
-import { Account, Horizon, Keypair, Networks, Operation, rpc, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
+import { Account, Address, Horizon, Keypair, Networks, Operation, rpc, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
+import { logger } from '../utils/logger';
+
+// ---------------------------------------------------------------------------
+// Retryable error classification
+// ---------------------------------------------------------------------------
+
+/**
+ * Transient error codes returned in the `status` field of a sendTransaction
+ * response or wrapped inside a thrown error.  These indicate a temporary
+ * network or sequencing problem that is worth retrying.
+ *
+ * Reference: https://developers.stellar.org/docs/data/rpc/api-reference/methods/sendTransaction
+ */
+export const RETRYABLE_ERROR_CODES: ReadonlySet<string> = new Set([
+  // Sequence number collision — can happen under concurrent submission.
+  'tx_bad_seq',
+  // Transient RPC / network-level statuses.
+  'TRY_AGAIN_LATER',
+  'TIMEOUT',
+  // Generic HTTP-level transients surfaced as strings by the SDK.
+  'gateway_timeout',
+  'service_unavailable',
+  'too_many_requests',
+  // Internal Horizon 503 / 429 strings
+  '503',
+  '429',
+]);
+
+/**
+ * Permanent error codes that should NOT be retried.  Surfacing them
+ * immediately gives callers accurate failure information and avoids
+ * burning retry budget on hopeless submissions.
+ */
+export const NON_RETRYABLE_ERROR_CODES: ReadonlySet<string> = new Set([
+  'tx_insufficient_balance',
+  'tx_no_account',
+  'tx_bad_auth',
+  'tx_bad_auth_extra',
+  'tx_not_supported',
+  'tx_fee_bump_inner_failed',
+  'tx_insufficient_fee',
+  'tx_no_source_account',
+  'FAILED',
+  'ERROR',
+]);
+
+/**
+ * Extracts a normalised error-code string from either a `sendTransaction`
+ * response object or a thrown network/SDK error.
+ *
+ * Returns `null` when no recognisable code can be extracted (caller should
+ * treat unknown codes as non-retryable to be safe).
+ */
+export function classifySubmitError(error: unknown): {
+  code: string | null;
+  retryable: boolean;
+} {
+  // Case 1: the SDK returned a response object with a status field.
+  if (error !== null && typeof error === 'object' && 'status' in (error as object)) {
+    const status = String((error as Record<string, unknown>).status);
+    return {
+      code: status,
+      retryable: RETRYABLE_ERROR_CODES.has(status),
+    };
+  }
+
+  // Case 2: a thrown Error whose message contains a known code.
+  if (error instanceof Error) {
+    const msg = error.message;
+
+    for (const code of RETRYABLE_ERROR_CODES) {
+      if (msg.includes(code)) {
+        return { code, retryable: true };
+      }
+    }
+    for (const code of NON_RETRYABLE_ERROR_CODES) {
+      if (msg.includes(code)) {
+        return { code, retryable: false };
+      }
+    }
+
+    // HTTP status codes embedded in error messages (e.g. "429 Too Many Requests").
+    const httpMatch = msg.match(/\b(429|503|504|502)\b/);
+    if (httpMatch) {
+      return { code: httpMatch[1], retryable: true };
+    }
+
+    return { code: null, retryable: false };
+  }
+
+  return { code: null, retryable: false };
+}
+
+// ---------------------------------------------------------------------------
+// Exponential-backoff retry helper
+// ---------------------------------------------------------------------------
+
+const MAX_SUBMIT_RETRIES = 3;
+const BASE_BACKOFF_MS = 200;
+
+/**
+ * Calls `fn` up to `maxAttempts` times with exponential backoff between
+ * attempts.  If the thrown error is classified as non-retryable it is
+ * re-thrown immediately without consuming the remaining retry budget.
+ *
+ * Logs each retry at `warn` level with the attempt number and error code.
+ *
+ * @param fn          Async function to call.
+ * @param maxAttempts Maximum number of total attempts (default: MAX_SUBMIT_RETRIES).
+ * @param context     Optional label used in log messages for traceability.
+ */
+export async function withRetry<T>(
+  fn: () => Promise<T>,
+  maxAttempts: number = MAX_SUBMIT_RETRIES,
+  context: string = 'sendTransaction',
+): Promise<T> {
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastError = err;
+      const { code, retryable } = classifySubmitError(err);
+
+      if (!retryable) {
+        logger.error(
+          { context, attempt, errorCode: code },
+          `[StellarService] ${context}: non-retryable error on attempt ${attempt}/${maxAttempts} (code=${code ?? 'unknown'}) — failing immediately`,
+        );
+        throw err;
+      }
+
+      if (attempt < maxAttempts) {
+        const backoffMs = BASE_BACKOFF_MS * Math.pow(2, attempt - 1);
+        logger.warn(
+          { context, attempt, errorCode: code, backoffMs },
+          `[StellarService] ${context}: retryable error on attempt ${attempt}/${maxAttempts} (code=${code ?? 'unknown'}) — retrying in ${backoffMs}ms`,
+        );
+        await new Promise<void>((resolve) => setTimeout(resolve, backoffMs));
+      } else {
+        logger.error(
+          { context, attempt, errorCode: code },
+          `[StellarService] ${context}: retryable error on attempt ${attempt}/${maxAttempts} (code=${code ?? 'unknown'}) — max retries exhausted`,
+        );
+      }
+    }
+  }
+
+  throw lastError;
+}
+
+// ---------------------------------------------------------------------------
+// Core error type
+// ---------------------------------------------------------------------------
+
+/**
+ * Thrown when a Soroban contract invocation cannot be completed —
+ * either a permanent failure (simulation/submit/on-chain FAILED) or
+ * a timeout after exhausting all fee-bump retries. `txHash` is set
+ * whenever a transaction was actually submitted to the network.
+ */
+export class StellarInvocationError extends Error {
+  txHash?: string;
+
+  constructor(message: string, txHash?: string) {
+    super(message);
+    this.name = 'StellarInvocationError';
+    this.txHash = txHash;
+  }
+}
+
+const MAX_SUBMISSION_RETRIES = 3;
+const SUBMISSION_RETRY_BASE_DELAY_MS = 1000;
+
+function isRetryableSubmissionError(error: unknown): boolean {
+  let current = error as Record<string, unknown> | null;
+
+  for (let depth = 0; current && depth < 3; depth++) {
+    const response = current.response as Record<string, unknown> | undefined;
+    const status = Number(current.statusCode ?? current.status ?? response?.statusCode ?? response?.status);
+
+    if (status === 429 || status === 504) return true;
+    if (status >= 400 && status < 500) return false;
+
+    const code = String(current.code ?? '').toUpperCase();
+    if (['ECONNRESET', 'ETIMEDOUT', 'ESOCKETTIMEDOUT', 'ECONNABORTED'].includes(code)) return true;
+
+    const message = String(current.message ?? '');
+    if (/socket hang up|timed? out|timeout/i.test(message)) return true;
+
+    current = current.cause as Record<string, unknown> | null;
+  }
+
+  return false;
+}
+
+async function sendTransactionWithRetry<T>(submit: () => Promise<T>): Promise<T> {
+  for (let retry = 0; ; retry++) {
+    try {
+      return await submit();
+    } catch (error) {
+      if (!isRetryableSubmissionError(error) || retry >= MAX_SUBMISSION_RETRIES) {
+        throw error;
+      }
+
+      const exponentialDelay = SUBMISSION_RETRY_BASE_DELAY_MS * (2 ** retry);
+      const delay = Math.round(exponentialDelay * (0.5 + Math.random() * 0.5));
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
+  }
+}
 
 /**
  * Builds, simulates, signs, and submits a Soroban contract invocation.
@@ -16,7 +228,7 @@ import { Account, Horizon, Keypair, Networks, Operation, rpc, TransactionBuilder
  *   3. Simulate via RPC to get resource fee estimates
  *   4. Set transaction fee = base_fee + resource_fee
  *   5. Sign with source_keypair
- *   6. Submit via RPC sendTransaction
+ *   6. Submit via RPC sendTransaction — wrapped in withRetry for transient errors
  *   7. Poll getTransaction until status is SUCCESS or FAILED (max 30s)
  *   8. On TIMEOUT: rebuild and resubmit with bumped fee (max 3 retries)
  *
@@ -30,7 +242,8 @@ export async function invokeContract(
   source_keypair?: Keypair,
 ): Promise<string> {
   const horizonUrl = process.env.HORIZON_URL ?? 'https://horizon-testnet.stellar.org';
-  const rpcUrl = process.env.STELLAR_RPC_URL ?? 'https://soroban-testnet.stellar.org';
+  const rpcUrl = process.env.STELLAR_RPC_URL;
+  if (!rpcUrl) throw new Error('STELLAR_RPC_URL env var is required');
   const networkPassphrase = process.env.STELLAR_NETWORK === 'public'
     ? Networks.PUBLIC
     : Networks.TESTNET;
@@ -50,82 +263,85 @@ export async function invokeContract(
 
   const invokeContractHostFunction = xdr.HostFunction.hostFunctionTypeInvokeContract(
     new xdr.InvokeContractArgs({
-      contractAddress: xdr.ScAddress.contractFromAddress(contract_address),
-      functionName: xdr.ScSymbol.fromString(method),
+      contractAddress: new Address(contract_address).toScAddress(),
+      functionName: method,
       args,
     }),
   );
 
   const baseFee = 100; // Base fee in stroops
-  let attempts = 0;
   const maxRetries = 3;
 
-  while (attempts < maxRetries) {
-    try {
-      // Step 1-2: Build transaction
-      const transaction = new TransactionBuilder(sourceAccount, {
-        fee: (baseFee * (1 + attempts)).toString(),
-        networkPassphrase,
-      })
-        .addOperation(Operation.invokeHostFunction({ hostFunction: invokeContractHostFunction, auth: [] }))
-        .setTimeout(30)
-        .build();
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    // Step 1-2: Build transaction (fee bumps by one baseFee increment per fee-bump retry)
+    const transaction = new TransactionBuilder(sourceAccount, {
+      fee: (baseFee * (1 + attempt)).toString(),
+      networkPassphrase,
+    })
+      .addOperation(Operation.invokeHostFunction({ func: invokeContractHostFunction, auth: [] }))
+      .setTimeout(30)
+      .build();
 
-      // Step 3: Simulate to get resource fee
-      const simulation = await sorobanServer.simulateTransaction(transaction);
-      if ('error' in simulation && simulation.error) {
-        throw new Error(`Simulation error: ${JSON.stringify(simulation.error)}`);
-      }
-
-      const simResult = simulation as { results?: Array<{ minResourceFee?: string }> };
-      const minResourceFee = simResult.results?.[0]?.minResourceFee;
-      const resourceFee = minResourceFee ? parseInt(minResourceFee, 10) : 0;
-
-      // Step 4: Set total fee
-      const totalFee = (baseFee * (1 + attempts)) + resourceFee;
-      transaction.fee = totalFee.toString();
-
-      // Step 5: Sign
-      transaction.sign(source_keypair);
-
-      // Step 6: Submit
-      const submitResponse = await sorobanServer.sendTransaction(transaction);
-
-      if (submitResponse.status !== 'PENDING') {
-        throw new Error(`Submit failed: ${submitResponse.status}`);
-      }
-
-      const txHash = submitResponse.hash;
-
-      // Step 7: Poll for result (max 30s)
-      const startTime = Date.now();
-      const maxWait = 30_000;
-
-      while (Date.now() - startTime < maxWait) {
-        const statusResponse = await sorobanServer.getTransaction(txHash);
-
-        if (statusResponse.status === 'SUCCESS') {
-          return txHash;
-        } else if (statusResponse.status === 'FAILED') {
-          throw new Error(`Transaction failed: ${JSON.stringify(statusResponse.resultXdr)}`);
-        }
-
-        await new Promise(resolve => setTimeout(resolve, 2000));
-      }
-
-      // Step 8: Timeout — retry with bumped fee
-      throw new Error('Transaction polling timed out');
-
-    } catch (err) {
-      attempts++;
-      if (attempts >= maxRetries) {
-        throw err;
-      }
+    // Step 3: Simulate to get resource fee
+    const simulation = await sorobanServer.simulateTransaction(transaction);
+    if ('error' in simulation && simulation.error) {
+      throw new StellarInvocationError(`Simulation error: ${JSON.stringify(simulation.error)}`);
     }
+
+    const simResult = simulation as { minResourceFee?: string; results?: Array<{ minResourceFee?: string }> };
+    const minResourceFee = simResult.minResourceFee ?? simResult.results?.[0]?.minResourceFee;
+    const resourceFee = minResourceFee ? parseInt(minResourceFee, 10) : 0;
+
+    // Step 4: Set total fee
+    const totalFee = (baseFee * (1 + attempt)) + resourceFee;
+    transaction.fee = totalFee.toString();
+
+    // Step 5: Sign
+    transaction.sign(source_keypair);
+
+    // Step 6: Submit
+    const submitResponse = await sendTransactionWithRetry(
+      () => sorobanServer.sendTransaction(transaction),
+    );
+
+    if (submitResponse.status !== 'PENDING') {
+      throw new StellarInvocationError(`Submit failed: ${submitResponse.status}`, submitResponse.hash);
+    }
+
+    const txHash = submitResponse.hash;
+
+    // Step 7: Poll for result (max 30s)
+    const startTime = Date.now();
+    const maxWait = 30_000;
+
+    while (Date.now() - startTime < maxWait) {
+      const statusResponse = await sorobanServer.getTransaction(txHash);
+
+      if (statusResponse.status === 'SUCCESS') {
+        return txHash;
+      } else if (statusResponse.status === 'FAILED') {
+        throw new StellarInvocationError(`Transaction failed: ${JSON.stringify(statusResponse.resultXdr)}`, txHash);
+      }
+
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+
+    // Step 8: Timeout — rebuild and resubmit with bumped fee (max 3 retries)
+    if (attempt >= maxRetries) {
+      throw new StellarInvocationError(`Transaction timed out after ${maxRetries} retries`, txHash);
+    }
+    logger.warn(
+      { attempt: attempt + 1, maxRetries, txHash },
+      `[StellarService] invokeContract: transaction ${txHash} timed out, retrying with bumped fee (attempt ${attempt + 1}/${maxRetries})`,
+    );
   }
 
-  throw new Error('Max retries exceeded');
+  throw new StellarInvocationError('Max retries exceeded');
 }
+
+// ---------------------------------------------------------------------------
+// readContractState
+// ---------------------------------------------------------------------------
 
 /**
  * Reads contract state using simulateTransaction (no fee, no state change).
@@ -156,8 +372,8 @@ export async function readContractState<T>(
 
   const invokeContractHostFunction = xdr.HostFunction.hostFunctionTypeInvokeContract(
     new xdr.InvokeContractArgs({
-      contractAddress: xdr.ScAddress.contractFromAddress(contract_address),
-      functionName: xdr.ScSymbol.fromString(method),
+      contractAddress: new Address(contract_address).toScAddress(),
+      functionName: method,
       args,
     }),
   );
@@ -166,7 +382,7 @@ export async function readContractState<T>(
     fee: '100',
     networkPassphrase,
   })
-    .addOperation(Operation.invokeHostFunction({ hostFunction: invokeContractHostFunction, auth: [] }))
+    .addOperation(Operation.invokeHostFunction({ func: invokeContractHostFunction, auth: [] }))
     .setTimeout(30)
     .build();
 
@@ -189,6 +405,10 @@ export async function readContractState<T>(
 
   return parseScVal(returnValue) as T;
 }
+
+// ---------------------------------------------------------------------------
+// subscribeToContractEvents
+// ---------------------------------------------------------------------------
 
 /**
  * Subscribes to the Horizon event stream for a specific contract address.
@@ -223,7 +443,7 @@ export function subscribeToContractEvents(
         reconnectAttempts = 0;
         backoffMs = 1000;
       } catch (err) {
-        console.error('[StellarService] Failed to parse event:', err);
+        logger.error({ err }, '[StellarService] Failed to parse event');
       }
     };
 
@@ -235,10 +455,13 @@ export function subscribeToContractEvents(
       if (reconnectAttempts < maxReconnectAttempts) {
         reconnectAttempts++;
         const delay = Math.min(backoffMs * Math.pow(2, reconnectAttempts - 1), 30000);
-        console.log(`[StellarService] Reconnecting in ${delay}ms (attempt ${reconnectAttempts}/${maxReconnectAttempts})`);
+        logger.warn(
+          { reconnectAttempts, maxReconnectAttempts, delay },
+          `[StellarService] Reconnecting in ${delay}ms (attempt ${reconnectAttempts}/${maxReconnectAttempts})`,
+        );
         setTimeout(connect, delay);
       } else {
-        console.error('[StellarService] Max reconnection attempts exceeded');
+        logger.error('[StellarService] Max reconnection attempts exceeded');
       }
     };
   };
@@ -253,6 +476,10 @@ export function subscribeToContractEvents(
     }
   };
 }
+
+// ---------------------------------------------------------------------------
+// parseScVal
+// ---------------------------------------------------------------------------
 
 /**
  * Converts a raw XDR ScVal into a JavaScript-native value.
@@ -306,6 +533,10 @@ export function parseScVal(scval: xdr.ScVal): unknown {
   throw new Error(`Unsupported ScVal type: ${type}`);
 }
 
+// ---------------------------------------------------------------------------
+// getCurrentBaseFee
+// ---------------------------------------------------------------------------
+
 /**
  * Returns the current recommended base fee in stroops from the Stellar network.
  * Calls Horizon /fee_stats endpoint and returns the p70 fee.
@@ -317,6 +548,10 @@ export async function getCurrentBaseFee(): Promise<number> {
   const feeStats = await horizonServer.feeStats();
   return parseInt(feeStats.p70_accepted_fee, 10);
 }
+
+// ---------------------------------------------------------------------------
+// fetchHistoricalEvents
+// ---------------------------------------------------------------------------
 
 /**
  * Fetches historical events from Horizon for a given ledger range.
@@ -402,7 +637,7 @@ export async function fetchHistoricalEvents(
             }
           }
         } catch (err) {
-          console.error('[StellarService] Error fetching operations:', err);
+          logger.error({ err }, '[StellarService] Error fetching operations');
         }
       }
 
@@ -413,17 +648,21 @@ export async function fetchHistoricalEvents(
     } catch (err) {
       retries++;
       if (retries >= maxRetries) {
-        console.error('[StellarService] Max retries exceeded fetching historical events:', err);
+        logger.error({ err }, '[StellarService] Max retries exceeded fetching historical events');
         throw err;
       }
       const delay = Math.pow(2, retries) * 1000;
-      console.log(`[StellarService] Rate limited, retrying in ${delay}ms`);
+      logger.warn({ retries, delay }, `[StellarService] Rate limited, retrying in ${delay}ms`);
       await new Promise(resolve => setTimeout(resolve, delay));
     }
   }
 
   return events;
 }
+
+// ---------------------------------------------------------------------------
+// Shared types
+// ---------------------------------------------------------------------------
 
 export interface RawStellarEvent {
   contract_address: string;
@@ -434,3 +673,49 @@ export interface RawStellarEvent {
   ledger_close_time: string;
   tx_hash: string;
 }
+
+// ---------------------------------------------------------------------------
+// getTreasuryBalance
+// ---------------------------------------------------------------------------
+
+/**
+ * Retrieves the current balance of the treasury contract or account in stroops (Issue #679).
+ * Returns balance in stroops as string.
+ */
+export async function getTreasuryBalance(): Promise<string> {
+  const treasuryAddress = process.env.TREASURY_CONTRACT_ADDRESS || process.env.TREASURY_ADDRESS;
+  const horizonUrl = process.env.HORIZON_URL ?? 'https://horizon-testnet.stellar.org';
+
+  if (!treasuryAddress) {
+    return '10000000000000'; // Default fallback balance (1,000,000 XLM in stroops)
+  }
+
+  try {
+    const horizonServer = new Horizon.Server(horizonUrl);
+    const account = await horizonServer.loadAccount(treasuryAddress);
+    const nativeBalance = account.balances.find((b: any) => b.asset_type === 'native');
+    if (nativeBalance && nativeBalance.balance) {
+      // 1 XLM = 10,000,000 stroops
+      const stroops = BigInt(Math.floor(parseFloat(nativeBalance.balance) * 1e7)).toString();
+      return stroops;
+    }
+  } catch (err) {
+    // If querying Horizon fails, fallback to conservative default
+  }
+
+  return '10000000000000';
+}
+
+// ---------------------------------------------------------------------------
+// Service facade
+// ---------------------------------------------------------------------------
+
+export const StellarService = {
+  getTreasuryBalance,
+  invokeContract,
+  readContractState,
+  subscribeToContractEvents,
+  parseScVal,
+  getCurrentBaseFee,
+  fetchHistoricalEvents,
+};

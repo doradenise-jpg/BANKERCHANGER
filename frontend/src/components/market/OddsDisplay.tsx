@@ -18,6 +18,15 @@ interface Outcome {
   color: string;
 }
 
+function safeBigInt(val?: string): bigint {
+  if (!val) return 0n;
+  try {
+    return BigInt(val);
+  } catch {
+    return 0n;
+  }
+}
+
 /** Parimutuel multiplier = (total_pool * (1 - fee)) / outcome_pool. Returns null when pool is zero. */
 function multiplier(outcomePool: bigint, totalPool: bigint, feeBps: number): number | null {
   if (outcomePool === 0n || totalPool === 0n) return null;
@@ -33,9 +42,9 @@ export function OddsDisplay({
   fighter_a,
   fighter_b,
 }: Readonly<OddsDisplayProps>): JSX.Element {
-  const a = BigInt(pool_a);
-  const b = BigInt(pool_b);
-  const d = BigInt(pool_draw);
+  const a = safeBigInt(pool_a);
+  const b = safeBigInt(pool_b);
+  const d = safeBigInt(pool_draw);
   const total = a + b + d;
 
   const outcomes: Outcome[] = [

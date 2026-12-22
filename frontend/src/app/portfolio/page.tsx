@@ -6,8 +6,9 @@
 
 import { useMemo, useCallback, useState, useEffect } from 'react';
 import Link from 'next/link';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { useWallet } from '../../hooks/useWallet';
-import { usePortfolio } from '../../hooks/usePortfolio';
+import { usePortfolio } from '../../hooks/queries/usePortfolio';
 import { useMarkets } from '../../hooks/useMarkets';
 import { ConnectPrompt } from '../../components/ui/ConnectPrompt';
 import { BetHistoryTable } from '../../components/bet/BetHistoryTable';
@@ -47,10 +48,26 @@ function BettorStats({ totalStaked, totalWon, totalLost, pendingClaimsCount }: B
 
 // ─── Page ────────────────────────────────────────────────────────────────────
 
+const PAGE_SIZE = 10;
+
 export default function PortfolioPage(): JSX.Element {
+  const router = useRouter();
+  const searchParams = useSearchParams();
   const { isConnected } = useWallet();
-  const { portfolio, isLoading, claimTxStatus, claimWinnings, claimRefund } = usePortfolio();
   const { markets } = useMarkets();
+  const {
+    portfolio,
+    bets: paginatedBets,
+    performance,
+    activePositions,
+    isLoading,
+    claimTxStatus,
+    claimWinnings,
+    claimRefund,
+    hasNextPage,
+    isFetchingNextPage,
+    loadNextPage,
+  } = usePortfolio(markets);
   const [claimingAll, setClaimingAll] = useState(false);
   const toast = useToast();
 
@@ -60,13 +77,34 @@ export default function PortfolioPage(): JSX.Element {
   );
 
   const allBets: Bet[] = useMemo(() => {
+    if (paginatedBets && paginatedBets.length > 0) {
+      return paginatedBets;
+    }
     if (!portfolio) return [];
     return [
       ...portfolio.pending_claims,
       ...portfolio.active_bets,
       ...portfolio.past_bets,
     ];
-  }, [portfolio]);
+  }, [paginatedBets, portfolio]);
+
+  const rawPage = searchParams.get('page');
+  const parsedPage = rawPage ? parseInt(rawPage, 10) : 1;
+  const currentPage = Number.isInteger(parsedPage) && parsedPage > 0 ? parsedPage : 1;
+
+  const totalBets = allBets.length;
+  const totalPages = Math.max(1, Math.ceil(totalBets / PAGE_SIZE));
+  const isOutOfRange = totalBets > 0 && currentPage > totalPages;
+
+  useEffect(() => {
+    if (isOutOfRange) {
+      router.replace('/portfolio?page=1');
+    }
+  }, [isOutOfRange, router]);
+
+  const displayedBets = useMemo(() => {
+    return allBets.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
+  }, [allBets, currentPage]);
 
   const handleClaimAll = useCallback(async () => {
     if (!portfolio || claimingAll) return;
@@ -114,6 +152,26 @@ export default function PortfolioPage(): JSX.Element {
     );
   }
 
+  if (isOutOfRange) {
+    return (
+      <main className="max-w-4xl mx-auto px-4 py-8 space-y-8">
+        <div className="text-center py-16 space-y-4 bg-gray-900 rounded-xl border border-gray-800 p-8" data-testid="out-of-range-empty-state">
+          <p className="text-4xl">📄</p>
+          <h2 className="text-lg font-bold text-white">No bets found on page {currentPage}</h2>
+          <p className="text-gray-400 text-sm">
+            Requested page exceeds available pages ({totalPages}).
+          </p>
+          <button
+            onClick={() => router.push('/portfolio?page=1')}
+            className="min-h-[44px] px-5 rounded-xl bg-amber-500 hover:bg-amber-400 font-semibold text-black text-sm"
+          >
+            Back to first page
+          </button>
+        </div>
+      </main>
+    );
+  }
+
   const pendingCount = portfolio!.pending_claims.length;
 
   return (
@@ -132,23 +190,133 @@ export default function PortfolioPage(): JSX.Element {
         )}
       </div>
 
+      <section aria-label="Open position performance" className="grid grid-cols-1 sm:grid-cols-3 gap-3 rounded-xl border border-gray-800 bg-gray-900 p-4">
+        <div>
+          <p className="text-xs text-gray-400">Total Invested</p>
+          <p className="mt-1 text-lg font-semibold text-white">{performance.totalInvestedXlm.toFixed(2)} XLM</p>
+        </div>
+        <div>
+          <p className="text-xs text-gray-400">Current Value</p>
+          <p className="mt-1 text-lg font-semibold text-white">{performance.currentValueXlm.toFixed(2)} XLM</p>
+        </div>
+        <div>
+          <p className="text-xs text-gray-400">Unrealized P&amp;L</p>
+          <p className={`mt-1 text-lg font-semibold ${performance.unrealizedPnlXlm >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+            {performance.unrealizedPnlXlm >= 0 ? '+' : ''}{performance.unrealizedPnlXlm.toFixed(2)} XLM
+            <span className="ml-2 text-sm">({performance.unrealizedPnlPercent >= 0 ? '+' : ''}{performance.unrealizedPnlPercent.toFixed(1)}%)</span>
+          </p>
+        </div>
+      </section>
+
+      {/* My Positions: open bets at current odds */}
+      <section aria-label="My Positions" className="space-y-3">
+        <h2 className="text-white font-semibold">My Positions</h2>
+        {activePositions.length === 0 ? (
+          <p className="text-gray-500 text-sm text-center py-6">No open positions.</p>
+        ) : (
+          <div className="overflow-x-auto -mx-4 px-4">
+            <table className="min-w-full text-sm text-left text-gray-300">
+              <thead>
+                <tr className="text-xs text-gray-500 border-b border-gray-800">
+                  <th className="pb-2 pr-4 whitespace-nowrap">Market</th>
+                  <th className="pb-2 pr-4 whitespace-nowrap">My Bet</th>
+                  <th className="pb-2 pr-4 whitespace-nowrap">Stake</th>
+                  <th className="pb-2 pr-4 whitespace-nowrap">Current Odds</th>
+                  <th className="pb-2 pr-4 whitespace-nowrap">Potential Payout</th>
+                  <th className="pb-2 whitespace-nowrap">Unrealized P&amp;L</th>
+                </tr>
+              </thead>
+              <tbody>
+                {activePositions.map(({ bet, position }) => {
+                  const market = marketsMap[bet.market_id];
+                  const marketLabel = market
+                    ? `${market.fighter_a} vs ${market.fighter_b}`
+                    : bet.market_id.slice(0, 8) + '…';
+                  const sideLabel = bet.side === 'fighter_a'
+                    ? market?.fighter_a ?? 'Fighter A'
+                    : bet.side === 'fighter_b'
+                    ? market?.fighter_b ?? 'Fighter B'
+                    : 'Draw';
+                  const pnl = position.unrealizedPnlXlm;
+                  return (
+                    <tr key={bet.tx_hash} className="border-b border-gray-800/50">
+                      <td className="py-3 pr-4 text-xs whitespace-nowrap text-gray-300">{marketLabel}</td>
+                      <td className="py-3 pr-4 whitespace-nowrap">{sideLabel}</td>
+                      <td className="py-3 pr-4 whitespace-nowrap">{position.costXlm.toFixed(2)} XLM</td>
+                      <td className="py-3 pr-4 whitespace-nowrap text-gray-400">{position.multiplier.toFixed(2)}x</td>
+                      <td className="py-3 pr-4 whitespace-nowrap">{position.potentialPayoutXlm.toFixed(2)} XLM</td>
+                      <td className={`py-3 whitespace-nowrap font-medium ${pnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                        {pnl >= 0 ? '+' : ''}{pnl.toFixed(2)} XLM
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
       {/* Stats */}
       <BettorStats
-        totalStaked={portfolio!.total_staked_xlm}
-        totalWon={portfolio!.total_won_xlm}
-        totalLost={portfolio!.total_lost_xlm}
+        totalStaked={portfolio!.total_staked_xlm ?? 0}
+        totalWon={portfolio!.total_won_xlm ?? 0}
+        totalLost={portfolio!.total_lost_xlm ?? 0}
         pendingClaimsCount={pendingCount}
       />
 
       {/* Bet history */}
       <section>
-        <h2 className="text-white font-semibold mb-3">Bet History</h2>
+        <div className="flex items-center justify-between mb-3">
+          <h2 className="text-white font-semibold">Bet History</h2>
+          {totalPages > 1 && (
+            <span className="text-xs text-gray-400">
+              Page {currentPage} of {totalPages}
+            </span>
+          )}
+        </div>
         <BetHistoryTable
-          bets={allBets}
+          bets={displayedBets}
           markets={marketsMap}
           onClaim={claimWinnings}
           onRefund={claimRefund}
         />
+        {totalPages > 1 && (
+          <div className="mt-4 flex items-center justify-between text-xs text-gray-400" data-testid="pagination-controls">
+            <span>
+              {(currentPage - 1) * PAGE_SIZE + 1}–{Math.min(currentPage * PAGE_SIZE, totalBets)} of {totalBets} bets
+            </span>
+            <div className="flex gap-2">
+              <button
+                onClick={() => router.push(`/portfolio?page=${currentPage - 1}`)}
+                disabled={currentPage <= 1}
+                aria-label="Previous page"
+                className="min-h-[32px] px-3 rounded-lg bg-gray-800 hover:bg-gray-700 disabled:opacity-40 disabled:cursor-not-allowed font-medium text-white transition-colors"
+              >
+                Previous
+              </button>
+              <button
+                onClick={() => router.push(`/portfolio?page=${currentPage + 1}`)}
+                disabled={currentPage >= totalPages}
+                aria-label="Next page"
+                className="min-h-[32px] px-3 rounded-lg bg-gray-800 hover:bg-gray-700 disabled:opacity-40 disabled:cursor-not-allowed font-medium text-white transition-colors"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        )}
+        {hasNextPage && (
+          <div className="mt-6 flex justify-center">
+            <button
+              onClick={loadNextPage}
+              disabled={isFetchingNextPage}
+              className="px-6 py-2.5 rounded-xl bg-gray-800 hover:bg-gray-700 disabled:opacity-50 text-sm font-semibold text-white transition-colors border border-gray-700 hover:border-gray-600"
+            >
+              {isFetchingNextPage ? 'Loading more bets…' : 'Load more'}
+            </button>
+          </div>
+        )}
       </section>
     </main>
   );
