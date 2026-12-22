@@ -41,6 +41,14 @@ setDbAdapter(defaultDbAdapter);
 
 const app = express();
 
+const trustedProxyIps = (env.TRUSTED_PROXY_IPS ?? '')
+  .split(',')
+  .map((ip) => ip.trim())
+  .filter(Boolean);
+if (trustedProxyIps.length > 0) {
+  app.set('trust proxy', trustedProxyIps);
+}
+
 // CORS configuration - must be before other middleware
 app.use(createCorsMiddleware());
 
@@ -207,7 +215,7 @@ const server = app.listen(PORT, () => {
   logger.info(`Startup health check — ${results.join(", ")}`);
 })();
 
-initActivityFeed(server);
+initActivityFeed(server, trustedProxyIps);
 
 // Bridge engagement leaderboard rank changes onto the WebSocket layer so
 // subscribed clients get real-time rank updates (issues #516, #517).

@@ -4,6 +4,7 @@ import jwt from 'jsonwebtoken';
 import { logger } from '../utils/logger';
 import type { RankUpdate } from '../models/Engagement';
 import { toMarketEventDTO } from '../dto/market.dto';
+import { resolveForwardedIp } from '../utils/client-ip';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -138,6 +139,7 @@ class ClientRateLimiter {
 // ---------------------------------------------------------------------------
 export class ActivityFeed {
   private wss: WebSocketServer;
+  private trustedProxyIps: string[];
   // marketId → set of subscribed sockets
   private subscriptions = new Map<string, Set<WebSocket>>();
   // leaderboardId → set of subscribed sockets
@@ -173,7 +175,8 @@ export class ActivityFeed {
   // ── Metrics ─────────────────────────────────────────────────────────────────
   private connectedClients = 0;
 
-  constructor(server: Server) {
+  constructor(server: Server, trustedProxyIps: string[] = []) {
+    this.trustedProxyIps = trustedProxyIps;
     this.wss = new WebSocketServer({ server });
     this.wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
       // ── Connection flooding protection ────────────────────────────────────
@@ -216,11 +219,11 @@ export class ActivityFeed {
   // ── Private helpers ─────────────────────────────────────────────────────────
 
   private _resolveIp(req: IncomingMessage): string {
-    const forwarded = req.headers['x-forwarded-for'];
-    if (typeof forwarded === 'string') {
-      return forwarded.split(',')[0]!.trim();
-    }
-    return req.socket.remoteAddress ?? 'unknown';
+    return resolveForwardedIp(
+      req.socket.remoteAddress,
+      req.headers['x-forwarded-for'],
+      this.trustedProxyIps,
+    );
   }
 
   private _startHeartbeat(): void {
@@ -423,6 +426,7 @@ export class ActivityFeed {
     const { marketId } = event as { marketId: string };
     if (event.type !== 'market:resolved' && !this.rateLimiter.allow(marketId)) return;
 
+    if (marketId) {
       const sockets = this.subscriptions.get(marketId);
       if (!sockets?.size) return;
 
@@ -436,9 +440,10 @@ export class ActivityFeed {
       return;
     }
 
-    if ('leaderboardId' in event && event.leaderboardId) {
-      const sockets = this.leaderboardSubscriptions.get(event.leaderboardId);
-      if (sockets?.size) {
+    const leaderboardId = (event as { leaderboardId?: string }).leaderboardId;
+    if (leaderboardId) {
+      const sockets = this.leaderboardSubscriptions.get(leaderboardId);
+      if (sockets) {
         const payload = JSON.stringify(event);
         for (const ws of sockets) {
           if (ws.readyState === WebSocket.OPEN) ws.send(payload);
@@ -536,8 +541,8 @@ export class ActivityFeed {
 // Singleton — initialised once in src/index.ts
 let _feed: ActivityFeed | null = null;
 
-export function initActivityFeed(server: Server): ActivityFeed {
-  _feed = new ActivityFeed(server);
+export function initActivityFeed(server: Server, trustedProxyIps: string[] = []): ActivityFeed {
+  _feed = new ActivityFeed(server, trustedProxyIps);
   return _feed;
 }
 
