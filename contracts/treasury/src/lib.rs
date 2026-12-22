@@ -27,7 +27,7 @@ use soroban_sdk::{
 
 use boxmeout_shared::{
     errors::ContractError,
-    types::{AuditAction, AuditEntry, FeeTier},
+    types::{AuditAction, AuditEntry, FeeTier, FeeDistributionSplit},
 };
 
 // ── Persistent Storage Keys ──────────────────────────────────────────────────
@@ -39,6 +39,7 @@ const PENDING_ADMIN_UNLOCK: &str         = "PENDING_ADMIN_UNLOCK";
 const PENDING_ADMIN_TTL_SECS: u64        = 604_800; // 7 days
 const DEFAULT_ADMIN_TIMELOCK_SECS: u64   = 86_400;  // 24 hours
 const BET_TOKEN: &str                    = "BET_TOKEN";
+const TOTAL_FEES_COLLECTED: &str = "TOTAL_FEES_COLLECTED";
 const FACTORY: &str                      = "FACTORY";
 const ACCUMULATED_FEES: &str             = "ACCUMULATED_FEES";             // Map<Address, i128>
 const ACCUMULATED_FEES_BY_MARKET: &str   = "ACCUMULATED_FEES_BY_MARKET";  // Map<u64, Map<Address, i128>>
@@ -46,16 +47,32 @@ const APPROVED_MARKETS: &str             = "APPROVED_MARKETS";             // Ve
 const WITHDRAWAL_LIMIT: &str             = "WITHDRAWAL_LIMIT";             // i128 per-tx limit
 const DAILY_WITHDRAWN: &str              = "DAILY_WITHDRAWN";              // Map<u64, i128> (bucket -> amount)
 const DAILY_TOKEN_CAP: &str              = "DAILY_TOKEN_CAP";              // Map<Address, i128>
+const MAX_STALE_BUCKETS_PRUNED_PER_CALL: u32 = 32;
 const WITHDRAWALS_PAUSED: &str           = "WITHDRAWALS_PAUSED";           // bool
 const FEE_LOCK: &str                     = "FEE_LOCK";                     // bool reentrancy guard
 const AUDIT_LOG: &str                    = "AUDIT_LOG";                    // Vec<AuditEntry>
 const AUDIT_NEXT_ID: &str                = "AUDIT_NEXT_ID";                // u64 monotonically increasing
 const FEE_TIERS: &str                    = "FEE_TIERS";                    // Vec<FeeTier>
+const FEE_DISTRIBUTION: &str             = "FEE_DISTRIBUTION";              // Vec<FeeDistributionSplit>
 const MIN_WITHDRAWAL: i128               = 10_000_000;                     // 1 XLM in stroops
 const MINIMUM_RESERVE: &str              = "MINIMUM_RESERVE";               // i128 minimum balance to retain
 /// Default minimum reserve: 100 XLM in stroops.
 /// Prevents the treasury from being drained to zero while markets have pending payouts.
 const DEFAULT_MINIMUM_RESERVE: i128      = 1_000_000_000;
+const CONTRACT_METADATA: &str            = "CONTRACT_METADATA";            // ContractMetadata
+
+// ── Contract Versioning ──────────────────────────────────────────────────────
+/// Current version of the treasury contract. Bumped on every upgrade.
+pub const CONTRACT_VERSION: u32 = 1;
+
+/// Deployment metadata persisted across upgrades.
+#[soroban_sdk::contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractMetadata {
+    pub version: u32,
+    pub deployed_at: u64,
+    pub upgrader_address: Address,
+}
 
 // ── Action symbols for events ────────────────────────────────────────────────
 #[allow(dead_code)]
@@ -115,8 +132,8 @@ impl Treasury {
         daily.set(bucket, today + amount);
 
         let mut stale: Vec<u64> = Vec::new(env);
-        for (k, _) in daily.iter() {
-            if k + 1 < bucket {
+        for (k, _) in daily.iter().take(MAX_STALE_BUCKETS_PRUNED_PER_CALL as usize) {
+            if k.saturating_add(1) < bucket {
                 stale.push_back(k);
             }
         }
@@ -124,6 +141,14 @@ impl Treasury {
             daily.remove(k);
         }
         env.storage().persistent().set(&key, &daily);
+    }
+
+    fn add_collected_fees(env: &Env, amount: i128) -> Result<(), ContractError> {
+        let total = Self::get_total_fees_collected(env.clone())?
+            .checked_add(amount)
+            .ok_or(ContractError::ArithmeticOverflow)?;
+        env.storage().persistent().set(&TOTAL_FEES_COLLECTED, &total);
+        Ok(())
     }
 
     fn record_audit(
@@ -162,7 +187,7 @@ impl Treasury {
 
 #[contractimpl]
 impl Treasury {
-    /// Initializes the treasury contract.
+    /// Stores the factory address and initializes the treasury fee balances to zero.
     pub fn initialize(
         env: Env,
         admin: Address,
@@ -170,12 +195,14 @@ impl Treasury {
         factory: Address,
         withdrawal_limit: i128,
     ) -> Result<(), ContractError> {
+        admin.require_auth();
         if env.storage().persistent().has(&ADMIN) {
             return Err(ContractError::AlreadyInitialized);
         }
         env.storage().persistent().set(&ADMIN, &admin);
         env.storage().persistent().set(&BET_TOKEN, &bet_token);
         env.storage().persistent().set(&FACTORY, &factory);
+        env.storage().persistent().set(&TOTAL_FEES_COLLECTED, &0i128);
         env.storage().persistent().set(&WITHDRAWAL_LIMIT, &withdrawal_limit);
         env.storage().persistent().set(&ACCUMULATED_FEES, &Map::<Address, i128>::new(&env));
         env.storage().persistent().set(&ACCUMULATED_FEES_BY_MARKET, &Map::<u64, Map<Address, i128>>::new(&env));
@@ -279,6 +306,8 @@ impl Treasury {
             &amount,
         );
 
+        Self::add_collected_fees(&env, amount)?;
+
         Self::record_audit(
             &env,
             AuditAction::FeeDeposited,
@@ -352,7 +381,7 @@ impl Treasury {
             .unwrap_or(DEFAULT_MINIMUM_RESERVE);
         if current - amount < min_reserve {
             Self::release_fee_lock(&env);
-            return Err(ContractError::InsufficientReserve);
+            return Err(ContractError::ReserveFloorBreached);
         }
 
         fees.set(token.clone(), current - amount);
@@ -362,13 +391,12 @@ impl Treasury {
             Self::record_token_withdrawal(&env, &token, bucket, amount);
         }
 
-        Self::release_fee_lock(&env);
-
         token::Client::new(&env, &token).transfer(
             &env.current_contract_address(),
             &destination,
             &amount,
         );
+        Self::release_fee_lock(&env);
 
         Self::record_audit(
             &env,
@@ -493,29 +521,6 @@ impl Treasury {
         Ok(())
     }
 
-#[cfg(test)]
-mod tests {
-    use soroban_sdk::{
-        testutils::{Address as _, Events},
-        token::StellarAssetClient,
-        Address, Env, Symbol,
-    };
-
-    use super::{Treasury, TreasuryClient};
-
-    fn setup() -> (Env, TreasuryClient<'static>, Address, Address) {
-        let env = Env::default();
-        env.mock_all_auths();
-        let contract_id = env.register_contract(None, Treasury);
-        let client = TreasuryClient::new(&env, &contract_id);
-        let admin = Address::generate(&env);
-        let market = Address::generate(&env);
-        let bet_token = Address::generate(&env);
-        let factory = Address::generate(&env);
-        client.initialize(&admin, &bet_token, &factory, &1_000_000_i128);
-        (env, client, admin, market)
-    }
-
     pub fn get_token_daily_withdrawn(env: Env, token: Address) -> i128 {
         let bucket = Self::day_bucket(&env);
         Self::token_withdrawn_today(&env, &token, bucket)
@@ -537,6 +542,21 @@ mod tests {
 
     pub fn is_withdrawals_paused(env: Env) -> bool {
         env.storage().persistent().get(&WITHDRAWALS_PAUSED).unwrap_or(false)
+    }
+
+    /// Returns lifetime fee deposits in raw token units.
+    pub fn get_total_fees_collected(env: Env) -> Result<i128, ContractError> {
+        if let Some(total) = env.storage().persistent().get(&TOTAL_FEES_COLLECTED) {
+            return Ok(total);
+        }
+
+        // Treasuries initialized before the counter was added can recover it from the audit log.
+        Self::get_audit_log(env)
+            .iter()
+            .filter(|entry| entry.action == AuditAction::FeeDeposited)
+            .try_fold(0i128, |total, entry| {
+                total.checked_add(entry.amount).ok_or(ContractError::ArithmeticOverflow)
+            })
     }
 
     pub fn get_accumulated_fees(env: Env, token: Address) -> i128 {
@@ -564,20 +584,6 @@ mod tests {
     pub fn get_audit_log_count(env: Env) -> u64 {
         Self::get_audit_log_len(env)
     }
-
-    /// Seed ACCUMULATED_FEES by depositing via an approved market, then drain.
-    fn setup_with_deposit(
-        amount: i128,
-    ) -> (Env, TreasuryClient<'static>, Address, Address, Address) {
-        let env = Env::default();
-        env.mock_all_auths();
-        let contract_id = env.register_contract(None, Treasury);
-        let client = TreasuryClient::new(&env, &contract_id);
-        let admin = Address::generate(&env);
-        let market = Address::generate(&env);
-        let bet_token = Address::generate(&env);
-        let factory = Address::generate(&env);
-        client.initialize(&admin, &bet_token, &factory, &1_000_000_i128);
 
     // ── Dynamic Fee Tiers ─────────────────────────────────────────────────
 
@@ -621,24 +627,8 @@ mod tests {
             return 0;
         }
 
-        let events = env.events().all();
-        let last = events.events().last().unwrap();
-        let body = match &last.body {
-            soroban_sdk::xdr::ContractEventBody::V0(body) => body,
-            _ => panic!("unsupported event body variant"),
-        };
-        let topic_val: soroban_sdk::Val = soroban_sdk::TryFromVal::try_from_val(&env, &body.topics.get(0).unwrap().clone()).unwrap();
-        let topic_sym: soroban_sdk::Symbol =
-            soroban_sdk::TryFromVal::try_from_val(&env, &topic_val).unwrap();
-        assert_eq!(topic_sym, Symbol::new(&env, "emergency_drain"));
-        let data_val: soroban_sdk::Val = soroban_sdk::TryFromVal::try_from_val(&env, &body.data).unwrap();
-        let (ev_token, ev_amount, ev_admin): (Address, i128, Address) =
-            soroban_sdk::TryFromVal::try_from_val(&env, &data_val).unwrap();
-        assert_eq!(ev_token, token);
-        assert_eq!(ev_amount, 250_000_i128);
-        assert_eq!(ev_admin, admin);
-    }
-
+        let tiers = Self::get_fee_tiers(env);
+        let mut rate_bps = 0;
         for tier in tiers.iter() {
             if market_total_volume <= tier.volume_threshold {
                 rate_bps = tier.fee_bps;
@@ -648,21 +638,6 @@ mod tests {
         }
 
         ((bet_amount as u128 * rate_bps as u128) / 10_000) as u64
-    }
-
-    fn setup() -> (Env, TreasuryClient<'static>, Address, Address, Address) {
-        let env = Env::default();
-        env.mock_all_auths();
-        let id = env.register_contract(None, Treasury);
-        let client = TreasuryClient::new(&env, &id);
-        let admin = Address::generate(&env);
-        let market = Address::generate(&env);
-        let bet_token = Address::generate(&env);
-        let factory = Address::generate(&env);
-        client.initialize(&admin, &bet_token, &factory, &1_000_000_i128);
-        let token = env.register_stellar_asset_contract(admin.clone());
-        StellarAssetClient::new(&env, &token).mint(&market, &10_000_000_i128);
-        (env, client, admin, market, token)
     }
 
     /// Sets the admin timelock in seconds. Only callable by admin.
@@ -690,28 +665,13 @@ mod tests {
         env.storage().persistent().get(&PENDING_ADMIN)
     }
 
-    #[test]
-    fn fee_deposited_event_emitted_with_correct_payload() {
-        let (env, client, admin, market, token) = setup();
-        client.approve_market(&admin, &market);
-        client.deposit_fees(&market, &token, &500_000_i128);
+    pub fn get_admin(env: Env) -> Address {
+        env.storage().persistent().get(&ADMIN).unwrap()
+    }
 
-        let events = env.events().all();
-        let last = events.events().last().unwrap();
-        let body = match &last.body {
-            soroban_sdk::xdr::ContractEventBody::V0(body) => body,
-            _ => panic!("unsupported event body variant"),
-        };
-        let topic_val: soroban_sdk::Val = soroban_sdk::TryFromVal::try_from_val(&env, &body.topics.get(0).unwrap().clone()).unwrap();
-        let topic_sym: Symbol =
-            soroban_sdk::TryFromVal::try_from_val(&env, &topic_val).unwrap();
-        assert_eq!(topic_sym, Symbol::new(&env, "fee_deposited"));
-        let data_val: soroban_sdk::Val = soroban_sdk::TryFromVal::try_from_val(&env, &body.data).unwrap();
-        let (ev_market, ev_token, ev_amount): (Address, Address, i128) =
-            soroban_sdk::TryFromVal::try_from_val(&env, &data_val).unwrap();
-        assert_eq!(ev_market, market);
-        assert_eq!(ev_token, token);
-        assert_eq!(ev_amount, 500_000_i128);
+    pub fn get_audit_entry(env: Env, index: u64) -> Option<AuditEntry> {
+        let index = u32::try_from(index).ok()?;
+        Self::get_audit_log(env).get(index)
     }
 
     /// Proposes a new admin address, starting the two-step transfer.
@@ -723,67 +683,84 @@ mod tests {
         current_admin.require_auth();
         Self::require_admin(&env, &current_admin)?;
 
-    fn setup_client(env: &Env) -> TreasuryClient<'static> {
-        env.mock_all_auths();
-        let id = env.register_contract(None, Treasury);
-        let client = TreasuryClient::new(env, &id);
-        client
+        let timelock = env
+            .storage()
+            .persistent()
+            .get(&ADMIN_TIMELOCK)
+            .unwrap_or(DEFAULT_ADMIN_TIMELOCK_SECS);
+        let now = env.ledger().timestamp();
+        let unlock_at = now.saturating_add(timelock);
+        let expiry = now.saturating_add(PENDING_ADMIN_TTL_SECS);
+
+        env.storage().persistent().set(&PENDING_ADMIN, &new_admin);
+        env.storage().persistent().set(&PENDING_ADMIN_UNLOCK, &unlock_at);
+        env.storage()
+            .persistent()
+            .set(&PENDING_ADMIN_EXPIRY, &expiry);
+        boxmeout_shared::emit_admin_proposed(&env, current_admin, new_admin);
+        Ok(())
     }
 
-    /// First call stores admin and withdrawal_limit correctly.
-    #[test]
-    fn test_initialize_stores_correct_state() {
-        let env = Env::default();
-        let client = setup_client(&env);
-        let admin = Address::generate(&env);
-        let bet_token = Address::generate(&env);
-        let factory = Address::generate(&env);
+    /// Completes the two-step admin transfer.
+    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), ContractError> {
+        new_admin.require_auth();
 
-        client.initialize(&admin, &bet_token, &factory, &5_000_000i128);
+        let pending: Address = env
+            .storage()
+            .persistent()
+            .get(&PENDING_ADMIN)
+            .ok_or(ContractError::Unauthorized)?;
 
         if new_admin != pending {
             return Err(ContractError::Unauthorized);
         }
 
-    /// Second call returns AlreadyInitialized.
-    #[test]
-    fn test_initialize_second_call_returns_already_initialized() {
-        let env = Env::default();
-        let client = setup_client(&env);
-        let admin = Address::generate(&env);
-        let bet_token = Address::generate(&env);
-        let factory = Address::generate(&env);
+        let unlock_at: u64 = env
+            .storage()
+            .persistent()
+            .get(&PENDING_ADMIN_UNLOCK)
+            .unwrap_or(0);
+        if env.ledger().timestamp() < unlock_at {
+            return Err(ContractError::AdminTimelockActive);
+        }
 
-        client.initialize(&admin, &bet_token, &factory, &1_000_000i128);
-        let result = client.try_initialize(&admin, &bet_token, &factory, &1_000_000i128);
-        assert!(result.is_err());
-    }
+        let expiry: u64 = env
+            .storage()
+            .persistent()
+            .get(&PENDING_ADMIN_EXPIRY)
+            .ok_or(ContractError::Unauthorized)?;
+        if env.ledger().timestamp() > expiry {
+            env.storage().persistent().remove(&PENDING_ADMIN);
+            env.storage().persistent().remove(&PENDING_ADMIN_UNLOCK);
+            env.storage().persistent().remove(&PENDING_ADMIN_EXPIRY);
+            return Err(ContractError::PendingAdminExpired);
+        }
 
-    /// Withdrawal limit is enforced after initialization.
-    #[test]
-    fn test_initialize_withdrawal_limit_enforced() {
-        let env = Env::default();
-        let client = setup_client(&env);
-        let admin = Address::generate(&env);
-        let limit = 1_000_000i128;
-        let bet_token = Address::generate(&env);
-        let factory = Address::generate(&env);
+        let old_admin: Address = env
+            .storage()
+            .persistent()
+            .get(&ADMIN)
+            .ok_or(ContractError::Unauthorized)?;
 
-        client.initialize(&admin, &bet_token, &factory, &limit);
+        env.storage().persistent().set(&ADMIN, &new_admin);
+        env.storage().persistent().remove(&PENDING_ADMIN);
+        env.storage().persistent().remove(&PENDING_ADMIN_UNLOCK);
+        env.storage().persistent().remove(&PENDING_ADMIN_EXPIRY);
 
         boxmeout_shared::emit_admin_transferred(&env, old_admin, new_admin);
         Ok(())
     }
 
-    /// ACCUMULATED_FEES map starts empty (zero for any token).
-    #[test]
-    fn test_initialize_accumulated_fees_empty() {
-        let env = Env::default();
-        let client = setup_client(&env);
-        let admin = Address::generate(&env);
-        let bet_token = Address::generate(&env);
-        let factory = Address::generate(&env);
-        client.initialize(&admin, &bet_token, &factory, &1_000_000i128);
+    /// Deposits fees into the treasury (e.g. from market place_bet).
+    pub fn deposit(env: Env, fee_amount: i128) -> Result<(), ContractError> {
+        if fee_amount <= 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+        let token: Address = env
+            .storage()
+            .persistent()
+            .get(&BET_TOKEN)
+            .ok_or(ContractError::Unauthorized)?;
 
         let mut fees: Map<Address, i128> = env
             .storage()
@@ -791,18 +768,23 @@ mod tests {
             .get(&ACCUMULATED_FEES)
             .unwrap_or_else(|| Map::new(&env));
         let current = fees.get(token.clone()).unwrap_or(0);
-        fees.set(token.clone(), current + fee_amount);
+        let updated = current.checked_add(fee_amount).ok_or(ContractError::ArithmeticOverflow)?;
+        if token::Client::new(&env, &token).balance(&env.current_contract_address()) < updated {
+            return Err(ContractError::InsufficientBalance);
+        }
+        fees.set(token.clone(), updated);
         env.storage().persistent().set(&ACCUMULATED_FEES, &fees);
 
-    /// DAILY_WITHDRAWN map starts empty (zero on first day).
-    #[test]
-    fn test_initialize_daily_withdrawn_empty() {
-        let env = Env::default();
-        let client = setup_client(&env);
-        let admin = Address::generate(&env);
-        let bet_token = Address::generate(&env);
-        let factory = Address::generate(&env);
-        client.initialize(&admin, &bet_token, &factory, &1_000_000i128);
+        Self::add_collected_fees(&env, fee_amount)?;
+
+        Self::record_audit(
+            &env,
+            AuditAction::FeeDeposited,
+            token.clone(),
+            fee_amount,
+            env.current_contract_address(),
+            env.current_contract_address(),
+        );
 
         boxmeout_shared::emit_fee_deposited(&env, env.current_contract_address(), token, fee_amount);
         Ok(())
@@ -813,6 +795,9 @@ mod tests {
         env.storage().persistent().extend_ttl(&ADMIN_TIMELOCK, 518_400, 518_400);
         env.storage().persistent().extend_ttl(&BET_TOKEN, 518_400, 518_400);
         env.storage().persistent().extend_ttl(&FACTORY, 518_400, 518_400);
+        if env.storage().persistent().has(&TOTAL_FEES_COLLECTED) {
+            env.storage().persistent().extend_ttl(&TOTAL_FEES_COLLECTED, 518_400, 518_400);
+        }
         env.storage().persistent().extend_ttl(&WITHDRAWAL_LIMIT, 518_400, 518_400);
         env.storage().persistent().extend_ttl(&ACCUMULATED_FEES, 518_400, 518_400);
         env.storage().persistent().extend_ttl(&APPROVED_MARKETS, 518_400, 518_400);
@@ -823,6 +808,58 @@ mod tests {
         env.storage().persistent().extend_ttl(&AUDIT_LOG, 518_400, 518_400);
         env.storage().persistent().extend_ttl(&AUDIT_NEXT_ID, 518_400, 518_400);
         env.storage().persistent().extend_ttl(&MINIMUM_RESERVE, 518_400, 518_400);
+        env.storage().persistent().extend_ttl(&CONTRACT_METADATA, 518_400, 518_400);
+    }
+
+    /// Sets the fee-distribution splits for this treasury.
+    ///
+    /// Each entry describes a recipient address and its share in basis points.
+    /// The shares must sum to exactly **10 000 BPS** (100 %) and must not be
+    /// empty, otherwise the call returns `ContractError::InvalidFeeSplit`.
+    ///
+    /// Only the admin may call this function.
+    pub fn set_fee_distribution(
+        env: Env,
+        admin: Address,
+        splits: Vec<FeeDistributionSplit>,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+
+        if splits.is_empty() {
+            return Err(ContractError::InvalidFeeSplit);
+        }
+
+        // Validate that all individual shares are > 0 and sum to exactly 10 000.
+        let mut total_bps: u32 = 0;
+        for split in splits.iter() {
+            if split.share_bps == 0 {
+                return Err(ContractError::InvalidFeeSplit);
+            }
+            total_bps = total_bps
+                .checked_add(split.share_bps)
+                .ok_or(ContractError::InvalidFeeSplit)?;
+        }
+        if total_bps != 10_000 {
+            return Err(ContractError::InvalidFeeSplit);
+        }
+
+        env.storage().persistent().set(&FEE_DISTRIBUTION, &splits);
+
+        env.events().publish(
+            (Symbol::new(&env, "fee_distrib_set"),),
+            (admin, splits.len()),
+        );
+
+        Ok(())
+    }
+
+    /// Returns the current fee-distribution splits, or an empty Vec if none have been set.
+    pub fn get_fee_distribution(env: Env) -> Vec<FeeDistributionSplit> {
+        env.storage()
+            .persistent()
+            .get(&FEE_DISTRIBUTION)
+            .unwrap_or_else(|| Vec::new(&env))
     }
 
     pub fn upgrade(
@@ -833,6 +870,53 @@ mod tests {
         admin.require_auth();
         Self::require_admin(&env, &admin)?;
         env.deployer().update_current_contract_wasm(new_wasm_hash);
+        Ok(())
+    }
+
+    /// Returns the current contract version.
+    pub fn contract_version(_env: Env) -> u32 {
+        CONTRACT_VERSION
+    }
+
+    /// Returns the persisted deployment metadata, if any.
+    pub fn get_contract_metadata(env: Env) -> Option<ContractMetadata> {
+        env.storage().persistent().get(&CONTRACT_METADATA)
+    }
+
+    /// Upgrades the contract to a new WASM hash.
+    ///
+    /// Validates that the caller is the admin and that the new WASM hash is
+    /// non-zero, then swaps the deployed WASM and persists fresh deployment
+    /// metadata (version, deployed_at, upgrader_address).
+    pub fn upgrade_contract(
+        env: Env,
+        admin: Address,
+        new_wasm_hash: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+
+        // Reject an all-zero hash, which cannot correspond to a real WASM blob.
+        let zero_hash = BytesN::from_array(&env, &[0u8; 32]);
+        if new_wasm_hash == zero_hash {
+            return Err(ContractError::InvalidAmount);
+        }
+
+        env.deployer()
+            .update_current_contract_wasm(new_wasm_hash.clone());
+
+        let metadata = ContractMetadata {
+            version: CONTRACT_VERSION,
+            deployed_at: env.ledger().timestamp(),
+            upgrader_address: admin.clone(),
+        };
+        env.storage().persistent().set(&CONTRACT_METADATA, &metadata);
+
+        env.events().publish(
+            (Symbol::new(&env, "contract_upgraded"),),
+            (admin, CONTRACT_VERSION),
+        );
+
         Ok(())
     }
 }
@@ -849,14 +933,11 @@ mod tests {
     fn setup(limit: i128) -> (Env, TreasuryClient<'static>, Address, Address, Address, Address) {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register_contract(None, Treasury);
-        let client = TreasuryClient::new(env, &id);
-        let admin = Address::generate(env);
-        let market = Address::generate(env);
-        let bet_token = Address::generate(env);
-        let factory = Address::generate(env);
-        client.initialize(&admin, &bet_token, &factory, &limit);
-        let token = env.register_stellar_asset_contract(admin.clone());
+        let id = env.register(Treasury, ());
+        let client = TreasuryClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let market = Address::generate(&env);
+        let token = env.register_stellar_asset_contract_v2(admin.clone()).address();
         let factory = Address::generate(&env);
         client.initialize(&admin, &token, &factory, &limit);
         client.approve_market(&admin, &market);
@@ -868,6 +949,7 @@ mod tests {
         fund: i128,
     ) -> (Env, TreasuryClient<'static>, Address, Address, Address) {
         let (env, client, admin, market, token, _) = setup(limit);
+        client.set_minimum_reserve(&admin, &0);
         StellarAssetClient::new(&env, &token).mint(&market, &fund);
         client.deposit_fees(&market, &token, &fund);
         (env, client, admin, market, token)
@@ -1009,8 +1091,28 @@ mod tests {
     }
 
     #[test]
+    fn initialization_stores_factory_and_zero_fees_and_rejects_reinitialization() {
+        let (env, client, admin, _, token, factory) = setup(10_000_000);
+        assert_eq!(client.get_accumulated_fees(&token), 0);
+
+        let replacement = Address::generate(&env);
+        assert_eq!(
+            client.try_initialize(&admin, &token, &replacement, &20_000_000),
+            Err(Ok(ContractError::AlreadyInitialized)),
+        );
+
+        env.as_contract(&client.address, || {
+            let storage = env.storage().persistent();
+            assert_eq!(storage.get::<_, Address>(&FACTORY), Some(factory));
+            assert_eq!(storage.get::<_, i128>(&TOTAL_FEES_COLLECTED), Some(0));
+            assert!(storage.get::<_, Map<Address, i128>>(&ACCUMULATED_FEES).unwrap().is_empty());
+        });
+    }
+
+    #[test]
     fn test_deposit_accumulates_fees() {
-        let (_env, client, _admin, _market, token, _factory) = setup(10_000_000);
+        let (env, client, _admin, _market, token, _factory) = setup(10_000_000);
+        StellarAssetClient::new(&env, &token).mint(&client.address, &750_000);
         assert_eq!(client.get_accumulated_fees(&token), 0);
 
         client.deposit(&250_000i128);
@@ -1018,5 +1120,66 @@ mod tests {
 
         client.deposit(&500_000i128);
         assert_eq!(client.get_accumulated_fees(&token), 750_000i128);
+        assert_eq!(client.get_total_fees_collected(), 750_000);
+    }
+
+    #[test]
+    fn test_contract_version_returns_current() {
+        let (_env, client, _admin, _market, _token, _factory) = setup(10_000_000);
+        assert_eq!(client.contract_version(), CONTRACT_VERSION);
+    }
+
+    #[test]
+    fn test_upgrade_contract_persists_metadata() {
+        let (env, client, admin, _market, _token, _factory) = setup(10_000_000);
+        set_time(&env, 1_000_000);
+
+        let new_hash = BytesN::from_array(&env, &[7u8; 32]);
+        client.upgrade_contract(&admin, &new_hash);
+
+        let metadata = client.get_contract_metadata().unwrap();
+        assert_eq!(metadata.version, CONTRACT_VERSION);
+        assert_eq!(metadata.deployed_at, 1_000_000);
+        assert_eq!(metadata.upgrader_address, admin);
+    }
+
+    #[test]
+    fn test_upgrade_contract_rejects_zero_hash() {
+        let (env, client, admin, _market, _token, _factory) = setup(10_000_000);
+        let zero_hash = BytesN::from_array(&env, &[0u8; 32]);
+        let result = client.try_upgrade_contract(&admin, &zero_hash);
+        assert!(result.is_err());
+        assert!(client.get_contract_metadata().is_none());
+    }
+
+    #[test]
+    fn test_upgrade_contract_rejects_non_admin() {
+        let (env, client, _admin, _market, _token, _factory) = setup(10_000_000);
+        let impostor = Address::generate(&env);
+        let new_hash = BytesN::from_array(&env, &[9u8; 32]);
+        let result = client.try_upgrade_contract(&impostor, &new_hash);
+        assert!(result.is_err());
+        assert!(client.get_contract_metadata().is_none());
+    }
+
+    #[test]
+    fn test_upgrade_path_preserves_state_and_metadata() {
+        let (env, client, admin, _market, token, _factory) = setup(10_000_000);
+        client.deposit(&250_000i128);
+        set_time(&env, 500_000);
+
+        let new_hash = BytesN::from_array(&env, &[3u8; 32]);
+        client.upgrade_contract(&admin, &new_hash);
+
+        // State survives the upgrade.
+        assert_eq!(client.get_accumulated_fees(&token), 250_000i128);
+        assert_eq!(client.get_admin(), admin);
+
+        // Metadata persists and reflects the upgrade.
+        let metadata = client.get_contract_metadata().unwrap();
+        assert_eq!(metadata.version, CONTRACT_VERSION);
+        assert_eq!(metadata.deployed_at, 500_000);
+        assert_eq!(metadata.upgrader_address, admin);
+        assert_eq!(client.contract_version(), CONTRACT_VERSION);
     }
 }

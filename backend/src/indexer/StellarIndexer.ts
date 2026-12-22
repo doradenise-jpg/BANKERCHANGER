@@ -1,16 +1,22 @@
 // ============================================================
 // BANKERCHANGER — Stellar Blockchain Indexer
 //
-// Listens to the Stellar network for contract events emitted
-// by MarketFactory, Market, and Treasury contracts.
-// Persists all relevant state changes to the PostgreSQL DB.
+// @deprecated Deprecated in favor of the standalone indexer microservice (/indexer).
+// The standalone microservice in /indexer is now the single authoritative indexer.
+// Backend reads events directly from the shared PostgreSQL DB (blockchain_events).
 // ============================================================
 
 import { pool } from '../config/db';
 import { rpc, Address, xdr } from '@stellar/stellar-sdk';
 import { subscribeToContractEvents, fetchHistoricalEvents } from '../services/StellarService';
-import { cacheDeletePattern } from '../services/cache.service';
-import { broadcastMarketResolved } from '../websocket/realtime';
+import { cacheDeletePattern, invalidateTag, CACHE_TAGS } from '../services/cache.service';
+import { tryGetActivityFeed, getActivityFeedIfInitialized, type ActivityEvent } from '../websocket/realtime';
+import {
+  findMissingRanges,
+  getProcessedRanges,
+  getLastProcessedLedger as getTrackerLastProcessed,
+  recordProcessedRange,
+} from './ledgerTracker';
 
 // Raw event shape returned by Stellar RPC / Horizon
 export interface RawStellarEvent {
@@ -27,7 +33,7 @@ const RPC_URL = process.env.STELLAR_RPC_URL || 'https://soroban-testnet.stellar.
 const FACTORY_CONTRACT = process.env.FACTORY_CONTRACT_ADDRESS || '';
 const TREASURY_CONTRACT = process.env.TREASURY_CONTRACT_ADDRESS || '';
 
-const server = new rpc.Server(RPC_URL);
+const server = new rpc.Server(RPC_URL, { allowHttp: process.env.NODE_ENV === 'test' });
 
 /**
  * Publishes to the WebSocket activity feed, if one has been initialised.
@@ -38,7 +44,10 @@ function publishActivity(event: ActivityEvent): void {
     const feed = tryGetActivityFeed() || getActivityFeedIfInitialized();
     feed?.publish(event);
   } catch (err) {
-    console.error('[Indexer] Failed to publish activity event:', err instanceof Error ? err.message : err);
+    log.error(
+      { err: err instanceof Error ? err.message : String(err), marketId: event.marketId },
+      'Failed to publish activity event',
+    );
   }
 }
 
@@ -61,6 +70,17 @@ const indexerHealth: IndexerHealth = {
 
 export function getIndexerHealth(): IndexerHealth {
   return { ...indexerHealth };
+}
+
+export async function getLatestLedgerCloseTime(): Promise<Date> {
+  const latestLedger = await server.getLatestLedger();
+  const closeTime = new Date(latestLedger.closeTime);
+
+  if (Number.isNaN(closeTime.getTime())) {
+    throw new Error('Stellar RPC returned an invalid latest ledger close time');
+  }
+
+  return closeTime;
 }
 
 // ── Exponential backoff for RPC failures ────────────────────────────────────
@@ -96,17 +116,23 @@ export async function startIndexer(): Promise<void> {
   const pollInterval = Number(process.env.POLL_INTERVAL_MS ?? 5000);
   let lastProcessed = await getLastProcessedLedger();
 
-  console.log(`[Indexer] Starting from ledger ${lastProcessed}`);
+  log.info({ lastProcessed }, 'Starting indexer');
 
   const checkpoint = await loadCheckpoint();
   if (checkpoint && checkpoint > lastProcessed) {
-    console.log(`[Indexer] Backfilling from ledger ${lastProcessed + 1} to ${checkpoint}`);
+    log.info(
+      { fromLedger: lastProcessed + 1, toLedger: checkpoint },
+      'Backfilling from checkpoint',
+    );
     await backfillFromLedger(lastProcessed + 1, checkpoint);
     lastProcessed = checkpoint;
   }
 
-  console.log(`[Indexer] Starting real-time subscription from ledger ${lastProcessed}`);
-  console.log(`[Indexer] Subscribing to contracts: factory=${FACTORY_CONTRACT}, treasury=${TREASURY_CONTRACT || 'not configured'}`);
+  log.info({ lastProcessed }, 'Starting real-time subscription');
+  log.info(
+    { factory: FACTORY_CONTRACT, treasury: TREASURY_CONTRACT || 'not configured' },
+    'Subscribing to contracts',
+  );
   
   const handleRealTimeEvent = async (event: unknown) => {
     try {
@@ -122,7 +148,7 @@ export async function startIndexer(): Promise<void> {
       };
       await processEvent(rawEvent);
     } catch (err) {
-      console.error('[Indexer] Error processing real-time event:', err);
+      log.error({ err }, 'Error processing real-time event');
     }
   };
 
@@ -133,7 +159,7 @@ export async function startIndexer(): Promise<void> {
   }
 
   process.on('SIGTERM', () => {
-    console.log('[Indexer] SIGTERM received, shutting down gracefully');
+    log.info('SIGTERM received, shutting down gracefully');
     indexerHealth.isRunning = false;
     unsubscribeFactory();
     unsubscribeTreasury();
@@ -141,7 +167,7 @@ export async function startIndexer(): Promise<void> {
   });
 
   process.on('SIGINT', () => {
-    console.log('[Indexer] SIGINT received, shutting down gracefully');
+    log.info('SIGINT received, shutting down gracefully');
     indexerHealth.isRunning = false;
     unsubscribeFactory();
     unsubscribeTreasury();
@@ -170,9 +196,14 @@ export async function startIndexer(): Promise<void> {
       indexerHealth.lastErrorAt = new Date().toISOString();
 
       const backoffMs = calculateBackoff(indexerHealth.consecutiveFailures);
-      console.error(
-        `[Indexer] Poll failed (consecutive failures: ${indexerHealth.consecutiveFailures}), retrying in ${backoffMs}ms:`,
-        err,
+      log.error(
+        {
+          err,
+          consecutiveFailures: indexerHealth.consecutiveFailures,
+          backoffMs,
+          lastProcessed,
+        },
+        'Poll failed, retrying after backoff',
       );
       await sleep(backoffMs);
     }
@@ -184,9 +215,9 @@ export async function pollOnce(lastProcessed: number): Promise<number> {
   const latestLedger = latestLedgerResponse.sequence;
 
   if (latestLedger < lastProcessed) {
-    console.warn(
-      `[Indexer] Re-org detected: latest ledger ${latestLedger} is behind ` +
-      `last processed ${lastProcessed}. Resuming from tip without replaying backward.`,
+    log.warn(
+      { latestLedger, lastProcessed },
+      'Re-org detected: latest ledger is behind last processed, resuming from tip without replaying backward',
     );
     await saveCheckpoint(latestLedger);
     return latestLedger;
@@ -197,27 +228,36 @@ export async function pollOnce(lastProcessed: number): Promise<number> {
     const ranges = await getProcessedRanges();
     const missing = findMissingRanges(fromLedger + 1, latestLedger, ranges);
     for (const range of missing) {
-      console.log(`[Indexer] Backfilling missing ledgers ${range.start}–${range.end}`);
+      log.info({ fromLedger: range.start, toLedger: range.end }, 'Backfilling missing ledgers');
       await backfillMissingLedgers(range.start, range.end, 100);
       lastProcessed = Math.max(lastProcessed, range.end);
     }
   } catch (err) {
     // Fallback if table not ready
+    log.debug({ err }, 'Processed-range tracking unavailable, skipping gap detection');
   }
 
   for (let seq = lastProcessed + 1; seq <= latestLedger; seq++) {
+    let processed = false;
     try {
       await processLedger(seq);
+      processed = true;
     } catch (err) {
       if (isLedgerRangeError(err)) {
-        console.warn(`[Indexer] Ledger ${seq} unavailable (pruned/out of range), skipping`, err);
+        log.warn({ err, ledgerSequence: seq }, 'Ledger unavailable (pruned/out of range), skipping');
       } else {
         throw err;
       }
     }
     await saveCheckpoint(seq);
     lastProcessed = seq;
+
+    if (processed) {
+      indexerLedgersProcessedTotal.inc();
+    }
   }
+
+  indexerLedgerLag.set(Math.max(latestLedger - lastProcessed, 0));
 
   return lastProcessed;
 }
@@ -242,7 +282,7 @@ export async function backfillMissingLedgers(
         await processLedger(seq);
       } catch (err) {
         if (isLedgerRangeError(err)) {
-          console.warn(`[Indexer] Ledger ${seq} unavailable during backfill, skipping`, err);
+          log.warn({ err, ledgerSequence: seq }, 'Ledger unavailable during backfill, skipping');
         } else {
           throw err;
         }
@@ -401,6 +441,9 @@ function buildEventPayload(
 // Ledger processing
 // ---------------------------------------------------------------------------
 
+const BLOCKCHAIN_EVENT_INSERT_BATCH_SIZE = 500;
+const BLOCKCHAIN_EVENT_INSERT_COLUMNS = 6;
+
 export async function processLedger(ledger_sequence: number): Promise<void> {
   const request: rpc.Api.GetEventsRequest = {
     startLedger: ledger_sequence,
@@ -419,13 +462,13 @@ export async function processLedger(ledger_sequence: number): Promise<void> {
     return;
   }
 
-  for (const event of response.events) {
+  const rawEvents: RawStellarEvent[] = response.events.map((event) => {
     const contractId = typeof event.contractId === 'string' ? event.contractId : event.contractId?.toString() || '';
     const eventType = (event.topic[0] as any)?.sym()?.toString() || 'unknown';
     const payload = buildEventPayload(eventType, event.topic, event.value);
     const data = JSON.stringify(payload);
 
-    const rawEvent: RawStellarEvent = {
+    return {
       contract_address: contractId,
       event_type: eventType,
       topics: event.topic.map((t: any) => scvToString(t)),
@@ -434,26 +477,47 @@ export async function processLedger(ledger_sequence: number): Promise<void> {
       ledger_close_time: event.ledgerClosedAt,
       tx_hash: event.txHash
     };
+  });
 
-    await pool.query(
-      `INSERT INTO blockchain_events
-         (contract_address, event_type, payload, ledger_sequence, ledger_close_time, tx_hash)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       ON CONFLICT (tx_hash) DO UPDATE
-         SET contract_address  = EXCLUDED.contract_address,
-             event_type        = EXCLUDED.event_type,
-             payload           = EXCLUDED.payload,
-             ledger_close_time = EXCLUDED.ledger_close_time`,
-      [
+  // ON CONFLICT cannot touch the same tx_hash twice in one statement, so keep only the
+  // last event per tx_hash. That is the row the per-event loop would have left behind.
+  const latestByTxHash = new Map<string, RawStellarEvent>();
+  for (const rawEvent of rawEvents) {
+    latestByTxHash.set(rawEvent.tx_hash, rawEvent);
+  }
+  const rows = [...latestByTxHash.values()];
+
+  for (let offset = 0; offset < rows.length; offset += BLOCKCHAIN_EVENT_INSERT_BATCH_SIZE) {
+    const chunk = rows.slice(offset, offset + BLOCKCHAIN_EVENT_INSERT_BATCH_SIZE);
+    const params: unknown[] = [];
+    const placeholders = chunk.map((rawEvent, row) => {
+      params.push(
         rawEvent.contract_address,
         rawEvent.event_type,
         rawEvent.data,
         rawEvent.ledger_sequence,
         rawEvent.ledger_close_time,
         rawEvent.tx_hash
-      ]
-    );
+      );
+      const base = row * BLOCKCHAIN_EVENT_INSERT_COLUMNS;
+      const refs = Array.from({ length: BLOCKCHAIN_EVENT_INSERT_COLUMNS }, (_, col) => `$${base + col + 1}`);
+      return `(${refs.join(', ')})`;
+    });
 
+    await pool.query(
+      `INSERT INTO blockchain_events
+         (contract_address, event_type, payload, ledger_sequence, ledger_close_time, tx_hash)
+       VALUES ${placeholders.join(', ')}
+       ON CONFLICT (tx_hash) DO UPDATE
+         SET contract_address  = EXCLUDED.contract_address,
+             event_type        = EXCLUDED.event_type,
+             payload           = EXCLUDED.payload,
+             ledger_close_time = EXCLUDED.ledger_close_time`,
+      params
+    );
+  }
+
+  for (const rawEvent of rawEvents) {
     await processEvent(rawEvent);
   }
 }
@@ -475,13 +539,26 @@ export async function processEvent(event: RawStellarEvent): Promise<void> {
       await handler(event);
       broadcastIndexedEvent(event);
     } else {
-      console.warn(
-        `[Indexer] Unknown event type "${event.event_type}" on contract ${event.contract_address} ` +
-        `(tx: ${event.tx_hash}, ledger: ${event.ledger_sequence}) — skipping`,
+      log.warn(
+        {
+          eventType: event.event_type,
+          contractAddress: event.contract_address,
+          txHash: event.tx_hash,
+          ledgerSequence: event.ledger_sequence,
+        },
+        'Unknown event type, skipping',
       );
     }
   } catch (err) {
-    console.error(`Error processing event ${event.tx_hash}:`, err);
+    log.error(
+      {
+        err,
+        eventType: event.event_type,
+        txHash: event.tx_hash,
+        ledgerSequence: event.ledger_sequence,
+      },
+      'Error processing event',
+    );
   }
 }
 
@@ -569,9 +646,13 @@ export async function handleMarketCreated(event: RawStellarEvent): Promise<void>
       ],
     );
 
+    await invalidateTag(CACHE_TAGS.marketLists);
     console.log(`[Indexer] Market created: ${marketData.market_id}`);
   } catch (err) {
-    console.error(`[Indexer] Error handling MarketCreated event:`, err);
+    log.error(
+      { err, ledgerSequence: event.ledger_sequence, txHash: event.tx_hash },
+      'Error handling MarketCreated event',
+    );
     throw err;
   }
 }
@@ -619,6 +700,7 @@ export async function handleBetPlaced(event: RawStellarEvent): Promise<void> {
       [bet.amount, marketId],
     );
     await client.query('COMMIT');
+    await invalidateTag(CACHE_TAGS.marketLists);
 
     const totalPool = Number(pools?.total_pool ?? 0);
     const sidePool = Number(pools?.side_pool ?? 0);
@@ -651,6 +733,7 @@ export async function handleMarketLocked(event: RawStellarEvent): Promise<void> 
     `UPDATE markets SET status = 'locked', updated_at = NOW() WHERE market_id = $1`,
     [p.market_id],
   );
+  await invalidateTag(CACHE_TAGS.marketLists);
 }
 
 export async function handleMarketResolved(event: RawStellarEvent): Promise<void> {
@@ -676,6 +759,18 @@ export async function handleMarketResolved(event: RawStellarEvent): Promise<void
           SET status = 'resolved', outcome = $1, resolved_at = $2, oracle_used = $3, updated_at = NOW()
         WHERE market_id = $4`,
       [outcome, resolvedAt, oracleAddress ?? null, marketId],
+    );
+
+    await enqueueWebhookEvent(
+      client,
+      'market.resolved',
+      event.tx_hash || `${marketId}:${resolvedAt}`,
+      {
+        id: event.tx_hash,
+        type: 'market.resolved',
+        created_at: resolvedAt,
+        data: p,
+      },
     );
 
     const { rows: [market] } = await client.query(
@@ -733,13 +828,8 @@ export async function handleMarketResolved(event: RawStellarEvent): Promise<void
     client.release();
   }
 
-  if (typeof p.market_id === 'string' && typeof p.outcome === 'string') {
-    broadcastMarketResolved(p.market_id, p.outcome, winnerOdds);
-  }
-
-  // Invalidate all Redis cache keys for this market
-  await cacheDeletePattern(`market:${p.market_id}*`);
-  await cacheDeletePattern(`markets:*`);
+  await cacheDeletePattern(`market:${marketId}*`);
+  await invalidateTag(CACHE_TAGS.marketLists);
 
   if (marketId) {
     publishActivity({ type: 'resolved', marketId, winningOutcomeId: outcome ?? '' });
@@ -777,6 +867,8 @@ export async function handleMarketCancelled(event: RawStellarEvent): Promise<voi
   } finally {
     client.release();
   }
+
+  await invalidateTag(CACHE_TAGS.marketLists);
 
   if (typeof p.market_id === 'string') {
     publishActivity({ type: 'cancelled', marketId: p.market_id });
@@ -827,9 +919,9 @@ export async function backfillLedgerRange(
   batch_size: number,
 ): Promise<void> {
   const total = to_ledger - from_ledger + 1;
-  console.log(
-    `[Backfill] Starting — ledgers ${from_ledger}–${to_ledger} ` +
-    `(${total} ledgers, batch_size=${batch_size})`,
+  log.info(
+    { fromLedger: from_ledger, toLedger: to_ledger, total, batchSize: batch_size },
+    'Backfill starting',
   );
 
   let processed = 0;
@@ -841,18 +933,18 @@ export async function backfillLedgerRange(
       try {
         await processLedger(seq);
       } catch (err) {
-        console.error(
-          `[Backfill] Failed to process ledger ${seq}, skipping:`,
-          err instanceof Error ? err.message : err,
+        log.error(
+          { err: err instanceof Error ? err.message : String(err), ledgerSequence: seq },
+          'Failed to process ledger during backfill, skipping',
         );
       }
       processed++;
 
       if (processed % 1_000 === 0) {
         const pct = ((processed / total) * 100).toFixed(1);
-        console.log(
-          `[Backfill] Progress: ${processed}/${total} ledgers processed ` +
-          `(${pct}%, current ledger: ${seq})`,
+        log.info(
+          { processed, total, pct, ledgerSequence: seq },
+          'Backfill progress',
         );
       }
     }
@@ -860,7 +952,7 @@ export async function backfillLedgerRange(
     await recordProcessedRange(batchStart, batchEnd);
   }
 
-  console.log(`[Backfill] Complete — ${processed} ledgers processed.`);
+  log.info({ processed }, 'Backfill complete');
 }
 
 export async function loadCheckpoint(): Promise<number | null> {
@@ -871,10 +963,10 @@ export async function loadCheckpoint(): Promise<number | null> {
 }
 
 export async function backfillFromLedger(fromLedger: number, toLedger?: number): Promise<void> {
-  console.log(`[Indexer] Backfilling from ledger ${fromLedger}${toLedger ? ` to ${toLedger}` : ''}`);
-  
+  log.info({ fromLedger, toLedger }, 'Backfilling from ledger');
+
   const events = await fetchHistoricalEvents(fromLedger, toLedger);
-  console.log(`[Indexer] Fetched ${events.length} historical events`);
+  log.info({ fromLedger, toLedger, eventCount: events.length }, 'Fetched historical events');
 
   for (const event of events) {
     await processEvent(event);

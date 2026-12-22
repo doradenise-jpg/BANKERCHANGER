@@ -11,11 +11,11 @@ import {
   calculatePayoutGroup4BodySchema,
   batchPayoutGroup4BodySchema,
 } from '../schemas/betGroup4.schemas';
-import { validateBody, validateParams, validateQuery } from '../api/middleware/validate';
+import { validateBody, validateParams, validateQuery } from '../middleware/validation.middleware';
 import { rateLimit } from '../middleware/rate-limit.middleware';
 import { AppError } from '../utils/AppError';
 import { pool } from '../config/db';
-import { acquireLock } from '../utils/distributedLock';
+import { invalidateTag, CACHE_TAGS } from '../services/cache.service';
 
 const router = Router();
 
@@ -56,43 +56,7 @@ router.post(
   '/place',
   betPlacementLimiter,
   validateBody(placeBetGroup4BodySchema),
-  async (req: Request, res: Response, next: NextFunction) => {
-    const client = await pool.connect();
-    let marketLock: Awaited<ReturnType<typeof acquireLock>> = null;
-    try {
-      const { market_id, bettor_address, side, amount, max_slippage_bps, idempotency_key } = req.body;
-
-      // PostgreSQL's row lock below remains authoritative; Redis adds a
-      // cross-instance guard when available without rejecting contending bets.
-      marketLock = await acquireLock({ key: `bet:market:${market_id}`, ttl: 60 });
-
-      await client.query('BEGIN');
-
-      const marketRes = await client.query(
-        'SELECT * FROM markets WHERE market_id = $1 FOR UPDATE',
-        [market_id]
-      );
-
-      if (marketRes.rows.length === 0) {
-        throw AppError.notFound(`Market with id '${market_id}' not found`);
-      }
-
-      const market = marketRes.rows[0];
-      if (market.status !== 'open') {
-        throw AppError.badRequest(`Cannot bet on market with status '${market.status}'`);
-      }
-
-      const betAmountBig = BigInt(amount);
-      const totalPoolBig = BigInt(market.total_pool ?? '0');
-      const sidePoolCol = side === 'fighter_a' ? 'pool_a' : side === 'fighter_b' ? 'pool_b' : 'pool_draw';
-      const currentSidePoolBig = BigInt(market[sidePoolCol] ?? '0');
-
-      // Calculate initial odds vs post-bet odds for slippage guard
-      if (totalPoolBig > 0n && currentSidePoolBig > 0n) {
-        const initialOddsBps = (totalPoolBig * 10000n) / currentSidePoolBig;
-        const newTotalPool = totalPoolBig + betAmountBig;
-        const newSidePool = currentSidePoolBig + betAmountBig;
-        const newOddsBps = (newTotalPool * 10000n) / newSidePool;
+  placeBet
 
         if (initialOddsBps > newOddsBps) {
           const slippageBps = Number(((initialOddsBps - newOddsBps) * 10000n) / initialOddsBps);
@@ -133,6 +97,7 @@ router.post(
       );
 
       await client.query('COMMIT');
+      await invalidateTag(CACHE_TAGS.marketLists);
 
       res.status(201).json({
         success: true,
@@ -144,7 +109,6 @@ router.post(
       next(err);
     } finally {
       client.release();
-      await marketLock?.release();
     }
   }
 );

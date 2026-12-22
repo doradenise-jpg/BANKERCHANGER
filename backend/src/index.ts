@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import express from "express";
 import pinoHttp from "pino-http";
 import { validateEnv } from "./config/env";
@@ -9,27 +10,37 @@ import { version } from '../package.json';
 import { createCorsMiddleware } from "./config/cors";
 import { setupSwagger } from "./config/swagger";
 import { errorMiddleware } from "./middleware/error.middleware";
+import { requireAdmin } from "./middleware/admin.middleware";
 import { initSentry, applySentryRequestHandler } from "./middleware/sentry.middleware";
 import { rateLimit } from "./middleware/rate-limit.middleware";
 import { requestLogging } from "./middleware/request-logging.middleware";
+import { requestContextMiddleware } from "./middleware/request-context.middleware";
 import { AppError } from "./utils/AppError";
 import { logger } from "./utils/logger";
 import { pool } from "./config/db";
 import { redis } from "./config/redis";
+import { requireAdminJwt } from "./middleware/requireAdminJwt.middleware";
 import authRouter from "./routes/auth.routes";
 import marketRouter from "./routes/market.routes";
 import governanceRouter from "./routes/governance.routes";
-import adminRouter from "./routes/admin.routes";
 import usersRouter from "./routes/users.routes";
+import adminRouter from "./routes/admin.routes";
+import operationsRouter from "./routes/operations.routes";
+import { register, httpRequestDuration, httpRequestsTotal } from "./services/metrics.service";
 
+import disputesRouter from "./routes/disputes.routes";
+import oracleRouter from "./routes/oracle.routes";
+import walletsRouter from "./routes/wallets.routes";
+import notificationsRouter from "./routes/notifications.routes";
+import leaderboardRouter from "./routes/leaderboard.routes";
 import engagementRouter from "./routes/engagement.routes";
-import { getPortfolio, getPlatformStats } from "./api/controllers/MarketController";
+import { getPortfolio, getPortfolioRoi, getPlatformStats } from "./api/controllers/MarketController";
 import claimsRouter from "./routes/bet.routes";
 import { startAutoResolutionCron, startAutoLockCron } from "./cron/autoResolution.cron";
 import { startCleanupCron } from "./cron/cleanup.cron";
+import { startWebhookDeliveryCron } from "./cron/webhookDelivery.cron";
 import { initActivityFeed, getActivityFeed } from "./websocket/realtime";
 import { engagementService } from "./services/engagement.service";
-import { register, httpRequestDuration, httpRequestsTotal } from "./services/metrics.service";
 
 import { setDbAdapter, defaultDbAdapter } from "./services/MarketService";
 
@@ -52,8 +63,23 @@ if (trustedProxyIps.length > 0) {
 // CORS configuration - must be before other middleware
 app.use(createCorsMiddleware());
 
-// Middleware
-app.use(pinoHttp({ logger }));
+// Logging middleware — must run first so every request (and every log line
+// emitted downstream) carries a request_id for tracing.
+app.use(
+  pinoHttp({
+    logger,
+    genReqId: (req, res) => {
+      const existing = req.headers["x-request-id"];
+      const id =
+        (typeof existing === "string" && existing) ||
+        (Array.isArray(existing) && existing[0]) ||
+        randomUUID();
+      res.setHeader("x-request-id", id);
+      return id;
+    },
+  }),
+);
+app.use(requestContextMiddleware);
 app.use(express.json());
 app.use(requestLogging);
 
@@ -81,20 +107,18 @@ app.use((req, res, next) => {
 });
 
 // Routes
-// Public health endpoint (Issue #682) — returns only { status, version, timestamp }
+// Public health endpoint — returns no internal service or version details.
 app.get("/health", async (_req, res) => {
   try {
     await pool.query("SELECT 1");
     await redis.ping();
     res.json({
       status: "healthy",
-      version,
       timestamp: new Date().toISOString(),
     });
   } catch {
     res.status(503).json({
       status: "unhealthy",
-      version,
       timestamp: new Date().toISOString(),
     });
   }
@@ -128,6 +152,7 @@ app.get("/health/detailed", requireAdminJwt, async (_req, res) => {
 
 // Rate-limited route groups
 app.use("/auth", rateLimit({ windowMs: 60_000, max: 10, keyBy: "ip" }));
+app.use("/api", healthRouter);
 app.use("/api", rateLimit({ windowMs: 60_000, max: 60, keyBy: "ip" })); // Public endpoints
 app.use("/api/oracle", rateLimit({ windowMs: 60_000, max: 10, keyBy: "ip" })); // Oracle endpoint stricter
 app.use("/api/admin", rateLimit({ windowMs: 60_000, max: 20, keyBy: "ip" })); // Admin endpoints
@@ -144,34 +169,16 @@ app.use("/api/engagement", engagementRouter);
 app.use("/api/claims", claimsRouter);
 app.use("/api/bets", claimsRouter);
 app.get("/api/stats", getPlatformStats);
+app.get("/api/portfolio/:address/roi", getPortfolioRoi);
 app.get("/api/portfolio/:address", getPortfolio);
 app.use("/api/users", usersRouter);
+app.use("/api/disputes", disputesRouter);
+app.use("/api/oracle", oracleRouter);
+app.use("/api/wallets", walletsRouter);
+app.use("/api/notifications", notificationsRouter);
+app.use("/api/leaderboard", leaderboardRouter);
 app.use("/api/admin", adminRouter);
-app.post("/trading/bet", (_req, res) => res.json({ ok: true }));
-app.post("/wallet/withdraw", (_req, res) => res.json({ ok: true }));
-
-// Example route that throws AppError
-app.get("/test-error", (_req, _res, next) => {
-  const error = AppError.notFound("Resource not found", undefined, { resource: "user" });
-  next(error);
-});
-
-// Example route with unhandled error
-app.get("/test-unhandled", (_req, _res) => {
-  throw new Error("Unexpected error occurred");
-});
-
-// Example route with validation error
-app.post("/api/users", (req, res, next) => {
-  if (!req.body.email) {
-    const error = AppError.badRequest("Validation error", undefined, {
-      field: "email",
-      reason: "Email is required",
-    });
-    return next(error);
-  }
-  res.json({ success: true });
-});
+app.use(operationsRouter);
 
 // 404 handler - must be before error middleware
 app.use((_req, _res, next) => {
@@ -217,16 +224,54 @@ const server = app.listen(PORT, () => {
 
 initActivityFeed(server, trustedProxyIps);
 
-// Bridge engagement leaderboard rank changes onto the WebSocket layer so
-// subscribed clients get real-time rank updates (issues #516, #517).
+  // Startup health check — catch misconfigured env vars or failed connections early
+  void (async () => {
+    const results: string[] = [];
+    try {
+      await pool.query("SELECT 1");
+      results.push("db: ok");
+    } catch (err) {
+      logger.error({ err }, "Startup health check FAILED — database unreachable");
+      results.push("db: FAILED");
+    }
+    try {
+      await redis.ping();
+      results.push("redis: ok");
+    } catch (err) {
+      logger.error({ err }, "Startup health check FAILED — redis unreachable");
+      results.push("redis: FAILED");
+    }
+    logger.info({ results }, "Startup health check complete");
+  })();
 
-// subscribed clients get real-time rank updates.
-engagementService.setRankUpdateListener((updates) => {
-  try {
-    getActivityFeed().emitLeaderboardRankUpdate(updates);
-  } catch (err) {
-    logger.warn({ err }, "Failed to emit leaderboard rank update");
-  }
-});
+  initActivityFeed(server, redis);
+  engagementService.setRankUpdateListener((updates) => {
+    try {
+      getActivityFeed().emitLeaderboardRankUpdate(updates);
+    } catch (err) {
+      logger.warn({ err }, "Failed to emit leaderboard rank update");
+    }
+  });
+
+  // Graceful shutdown on SIGTERM (Docker stop) / SIGINT: stop accepting
+  // connections, drain in-flight requests for up to 10s, then close DB and
+  // Redis before exiting. A second signal falls through to the default action.
+  const SHUTDOWN_TIMEOUT_MS = 10_000;
+  const shutdown = (signal: string) => {
+    logger.info({ signal }, "Shutdown signal received, draining in-flight requests");
+    const forceExit = setTimeout(() => {
+      logger.warn({ timeout_ms: SHUTDOWN_TIMEOUT_MS }, "Drain timed out, forcing exit");
+      process.exit(1);
+    }, SHUTDOWN_TIMEOUT_MS);
+    server.close(async () => {
+      await Promise.allSettled([pool.end(), redis.quit()]);
+      clearTimeout(forceExit);
+      logger.info("Shutdown complete");
+      process.exit(0);
+    });
+  };
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
+}
 
 export default app;

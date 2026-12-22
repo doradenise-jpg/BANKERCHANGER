@@ -1,6 +1,8 @@
 import {
   pgTable,
   serial,
+  bigserial,
+  bigint,
   text,
   numeric,
   boolean,
@@ -38,6 +40,7 @@ export const markets = pgTable(
     lock_before_secs: integer('lock_before_secs').default(3600),
     created_at: timestamp('created_at', { withTimezone: true }).defaultNow(),
     updated_at: timestamp('updated_at', { withTimezone: true }).defaultNow(),
+    deleted_at: timestamp('deleted_at', { withTimezone: true }),
     ledger_sequence: integer('ledger_sequence').default(0),
   },
   (table) => ({
@@ -69,6 +72,32 @@ export const bets = pgTable(
     bettor_address_idx: index('bets_bettor_address_idx').on(table.bettor_address),
     market_id_claimed_idx: index('bets_market_id_claimed_idx').on(table.market_id, table.claimed),
     tx_hash_idx: uniqueIndex('bets_tx_hash_idx').on(table.tx_hash),
+  }),
+);
+
+export const bets_archive = pgTable(
+  'bets_archive',
+  {
+    id: serial('id').primaryKey(),
+    market_id: text('market_id').notNull(),
+    bettor_address: text('bettor_address').notNull(),
+    side: text('side').notNull(),
+    amount: numeric('amount').notNull(),
+    amount_xlm: numeric('amount_xlm').default('0'),
+    odds_snapshot: jsonb('odds_snapshot'),
+    placed_at: timestamp('placed_at', { withTimezone: true }).defaultNow(),
+    claimed: boolean('claimed').default(false),
+    claimed_at: timestamp('claimed_at', { withTimezone: true }),
+    payout: numeric('payout'),
+    tx_hash: text('tx_hash').notNull().unique(),
+    ledger_sequence: integer('ledger_sequence').default(0),
+    archived_at: timestamp('archived_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    market_id_idx: index('bets_archive_market_id_idx').on(table.market_id),
+    archived_at_idx: index('bets_archive_archived_at_idx').on(table.archived_at),
+    placed_at_idx: index('bets_archive_placed_at_idx').on(table.placed_at),
+    tx_hash_idx: uniqueIndex('bets_archive_tx_hash_idx').on(table.tx_hash),
   }),
 );
 
@@ -190,6 +219,7 @@ export const users = pgTable(
   {
     id: text('id').primaryKey(),
     email: text('email').notNull().unique(),
+    stellar_address: text('stellar_address'),
     password_hash: text('password_hash').notNull(),
     email_verified: boolean('email_verified').default(false),
     two_factor_enabled: boolean('two_factor_enabled').default(false),
@@ -199,9 +229,32 @@ export const users = pgTable(
     password_version: integer('password_version').default(0),
     created_at: timestamp('created_at', { withTimezone: true }).defaultNow(),
     updated_at: timestamp('updated_at', { withTimezone: true }).defaultNow(),
+    deleted_at: timestamp('deleted_at', { withTimezone: true }),
   },
   (table) => ({
     email_idx: uniqueIndex('users_email_idx').on(table.email),
+  }),
+);
+
+export const user_notification_settings = pgTable('user_notification_settings', {
+  user_id: text('user_id').primaryKey().references(() => users.id, { onDelete: 'cascade' }),
+  email_enabled: boolean('email_enabled').notNull().default(true),
+  push_enabled: boolean('push_enabled').notNull().default(true),
+  settings: jsonb('settings').notNull().default({}),
+  created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const user_market_favorites = pgTable(
+  'user_market_favorites',
+  {
+    user_id: text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+    market_id: text('market_id').notNull().references(() => markets.market_id, { onDelete: 'cascade' }),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    pk: primaryKey({ columns: [table.user_id, table.market_id] }),
+    market_id_idx: index('user_market_favorites_market_id_idx').on(table.market_id),
   }),
 );
 
@@ -409,6 +462,79 @@ export const user_notifications = pgTable(
   }),
 );
 
+export const webhook_subscriptions = pgTable(
+  'webhook_subscriptions',
+  {
+    id: text('id').primaryKey(),
+    user_id: text('user_id'),
+    url: text('url').notNull(),
+    secret: text('secret').notNull(),
+    topics: text('topics').array().notNull(),
+    description: text('description'),
+    status: text('status').notNull().default('active'),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    user_id_idx: index('webhook_subscriptions_user_id_idx').on(table.user_id),
+    status_idx: index('webhook_subscriptions_status_idx').on(table.status),
+  }),
+);
+
+export const webhook_deliveries = pgTable(
+  'webhook_deliveries',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    webhook_id: text('webhook_id').notNull(),
+    target_url: text('target_url').notNull(),
+    signing_secret: text('signing_secret').notNull(),
+    event_type: text('event_type').notNull(),
+    event_key: text('event_key').notNull(),
+    payload: jsonb('payload').notNull(),
+    status: text('status').notNull().default('pending'),
+    attempt_count: integer('attempt_count').notNull().default(0),
+    retry_count: integer('retry_count').notNull().default(0),
+    next_attempt_at: timestamp('next_attempt_at', { withTimezone: true }).notNull().defaultNow(),
+    locked_at: timestamp('locked_at', { withTimezone: true }),
+    last_error_response_code: integer('last_error_response_code'),
+    last_error: text('last_error'),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    delivered_at: timestamp('delivered_at', { withTimezone: true }),
+  },
+  (table) => ({
+    unique_event_idx: uniqueIndex('webhook_deliveries_unique_event_idx').on(
+      table.webhook_id,
+      table.event_type,
+      table.event_key,
+    ),
+    status_attempt_idx: index('webhook_deliveries_status_attempt_idx').on(
+      table.status,
+      table.next_attempt_at,
+    ),
+    webhook_id_idx: index('webhook_deliveries_webhook_id_idx').on(table.webhook_id),
+  }),
+);
+
+export const webhook_delivery_dead_letters = pgTable(
+  'webhook_delivery_dead_letters',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    delivery_id: bigint('delivery_id', { mode: 'number' })
+      .notNull()
+      .references(() => webhook_deliveries.id),
+    webhook_id: text('webhook_id').notNull(),
+    event_type: text('event_type').notNull(),
+    payload: jsonb('payload').notNull(),
+    attempt_count: integer('attempt_count').notNull(),
+    last_error_response_code: integer('last_error_response_code'),
+    last_error: text('last_error').notNull(),
+    failed_at: timestamp('failed_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    delivery_id_idx: index('webhook_delivery_dead_letters_delivery_id_idx').on(table.delivery_id),
+  }),
+);
+
 export const refresh_token_issuances = pgTable(
   'refresh_token_issuances',
   {
@@ -432,6 +558,8 @@ export type Market = typeof markets.$inferSelect;
 export type NewMarket = typeof markets.$inferInsert;
 export type Bet = typeof bets.$inferSelect;
 export type NewBet = typeof bets.$inferInsert;
+export type BetArchive = typeof bets_archive.$inferSelect;
+export type NewBetArchive = typeof bets_archive.$inferInsert;
 export type BlockchainEvent = typeof blockchain_events.$inferSelect;
 export type OracleReport = typeof oracle_reports.$inferSelect;
 export type NotificationJob = typeof notification_jobs.$inferSelect;

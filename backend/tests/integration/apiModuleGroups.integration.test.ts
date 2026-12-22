@@ -14,8 +14,8 @@ jest.mock('../../src/middleware/auth.middleware', () => ({
   },
 }));
 
-jest.mock('../../src/middleware/requireAdminJwt.middleware', () => ({
-  requireAdminJwt: (req: any, _res: any, next: any) => {
+jest.mock('../../src/middleware/admin.middleware', () => ({
+  requireAdmin: (req: any, _res: any, next: any) => {
     req.user = { id: 'admin-user-id', role: 'admin' };
     next();
   },
@@ -44,7 +44,7 @@ jest.mock('../../src/services/redis-lua', () => ({
   incrWithExpire: jest.fn().mockResolvedValue(1),
 }));
 
-import request from 'supertest';
+import request from '../helpers/openapi-test-request';
 import { incrWithExpire } from '../../src/services/redis-lua';
 import { errorMiddleware } from '../../src/middleware/error.middleware';
 
@@ -73,8 +73,7 @@ describe('Endpoint Group 19: Wallets & Payments', () => {
   it('GET /test - validates query parameters', async () => {
     const res = await request(app).get('/test?page=0&limit=500');
     expect(res.status).toBe(422);
-    expect(res.body).toHaveProperty('errors');
-    expect(Array.isArray(res.body.errors)).toBe(true);
+    expect(res.body.error).toMatchObject({ code: 'VALIDATION_ERROR', details: expect.any(Array) });
   });
 
   it('GET /test/:walletId - returns wallet detail', async () => {

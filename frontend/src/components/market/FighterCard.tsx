@@ -6,6 +6,7 @@
 // ============================================================
 
 import Image from 'next/image';
+import { sanitizeText, sanitizeUrl } from '../../utils/sanitizeText';
 
 interface FighterCardProps {
   name: string;
@@ -22,13 +23,16 @@ interface FighterCardProps {
 }
 
 export function FighterCard({
-  name,
+  name: rawName,
   odds,
   poolXlm,
-  photoUrl,
+  photoUrl: rawPhotoUrl,
   isUserBet = false,
   isWinner = false,
 }: Readonly<FighterCardProps>): JSX.Element {
+  // API-sourced strings: strip markup and reject non-http(s) URLs before rendering.
+  const name = sanitizeText(rawName);
+  const photoUrl = sanitizeUrl(rawPhotoUrl);
   const oddsPercent = (odds / 100).toFixed(1);
   const poolFormatted = poolXlm.toLocaleString(undefined, { maximumFractionDigits: 0 });
 
@@ -57,7 +61,7 @@ export function FighterCard({
 
       {/* Odds */}
       <div className="text-center">
-        <p className="text-2xl font-bold text-amber-400">{oddsPercent}%</p>
+        <p className="text-2xl font-bold text-amber-400">{oddsPercent}</p>
         <p className="text-xs text-gray-500 mt-0.5">implied odds</p>
       </div>
 

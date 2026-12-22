@@ -9,7 +9,9 @@ import { logger } from '../utils/logger';
 
 export { redis };
 
-import { cacheMissesTotal } from './metrics.service';
+export const CACHE_TAGS = {
+  marketLists: 'markets:list',
+} as const;
 
 /**
  * Get a value from cache by key.
@@ -18,7 +20,11 @@ import { cacheMissesTotal } from './metrics.service';
 export async function get<T>(key: string): Promise<T | null> {
   try {
     const data = await redis.get(key);
-    return data ? (JSON.parse(data) as T) : null;
+    if (data) {
+      cacheHitsTotal.inc();
+      return JSON.parse(data) as T;
+    }
+    return null;
   } catch (err) {
     logger.warn({ err, key }, 'cache.get: Redis unavailable, bypassing cache');
     cacheMissesTotal.inc({ reason: 'redis_unavailable' });
@@ -72,6 +78,13 @@ export async function delPattern(pattern: string): Promise<void> {
 }
 
 /**
+ * Invalidate all cache keys whose namespace matches the supplied tag.
+ */
+export async function invalidateTag(tag: string): Promise<void> {
+  await delPattern(`${tag}:*`);
+}
+
+/**
  * Get a value from cache, or compute and cache it if missing.
  * @param key - Cache key
  * @param ttl_seconds - TTL for cached value
@@ -86,6 +99,7 @@ export async function getOrSet<T>(
     // Try to get from cache first
     const cached = await get<T>(key);
     if (cached !== null) {
+      cacheHitsTotal.inc();
       return cached;
     }
 

@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from '@jest/globals';
 import express from 'express';
-import request from 'supertest';
+import request from '../helpers/openapi-test-request';
 import categoriesGroup14Router from '../../src/routes/categoriesGroup14.routes';
 import { errorMiddleware } from '../../src/middleware/error.middleware';
 
@@ -69,7 +69,7 @@ describe('Categories, Tagging & Live Odds (Endpoint Group 14) Integration Tests'
         .query({ q: 'T' });
 
       expect(res.status).toBe(422);
-      expect(res.body.errors).toBeDefined();
+      expect(res.body.error).toMatchObject({ code: 'VALIDATION_ERROR', details: expect.any(Array) });
     });
   });
 

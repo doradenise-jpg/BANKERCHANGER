@@ -1,14 +1,54 @@
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
-import { Server } from 'http';
-import { getInvoices, getInvoiceById } from './db';
+import { randomUUID } from 'crypto';
 import { getPollerHealth } from './poller';
 import { isLive, isReady, getReadinessDetails, getHealthResponse } from './health';
+import { getMetricsPrometheusFormat } from './metrics';
+import { logger } from './logger';
 
 const app = express();
 
 app.use(cors());
 app.use(express.json());
+
+// ── Request ID Injection for Tracing (#1134) ─────────────────────────────────
+
+declare global {
+  // eslint-disable-next-line @typescript-eslint/no-namespace
+  namespace Express {
+    interface Request {
+      request_id?: string;
+      log?: typeof logger;
+    }
+  }
+}
+
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const incoming = req.headers['x-request-id'];
+  const requestId =
+    (Array.isArray(incoming) ? incoming[0] : incoming) || randomUUID();
+
+  req.request_id = requestId;
+  res.setHeader('x-request-id', requestId);
+
+  // Child logger bound to request_id so every log line carries it.
+  req.log = logger.child({ request_id: requestId });
+
+  const start = Date.now();
+  res.on('finish', () => {
+    req.log?.info(
+      {
+        method: req.method,
+        url: req.originalUrl,
+        status: res.statusCode,
+        duration_ms: Date.now() - start,
+      },
+      'http request completed',
+    );
+  });
+
+  next();
+});
 
 // ── In-Flight Request Tracking & Graceful Shutdown (#698) ────────────────────
 
@@ -43,44 +83,65 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 });
 
 /**
- * Gracefully shuts down the HTTP server by waiting for in-flight requests to complete.
- * Waits up to timeoutMs (default 30s).
+ * Gracefully shuts down the HTTP server by waiting for in-flight requests and event batches to complete.
+ * Waits up to timeoutMs (default 10s).
  */
 export async function gracefulShutdown(
   httpServer?: Server,
-  timeoutMs = 30000,
+  timeoutMs = 10000,
 ): Promise<{ abortedRequests: number; durationSeconds: number }> {
   isShuttingDown = true;
   const startTime = Date.now();
   let abortedRequests = 0;
 
-  logger.info({ activeRequests: activeRequestsCount, timeoutMs }, 'SIGTERM received: beginning graceful shutdown, stopping new connections');
+  logger.info(
+    { timeout_ms: timeoutMs },
+    'graceful shutdown beginning; stopping new tasks',
+  );
+
+  // Stop accepting new poll tasks on SIGTERM
+  try {
+    const { pollerHealth } = await import('./poller');
+    pollerHealth.isRunning = false;
+  } catch {}
 
   if (httpServer) {
     httpServer.close();
   }
+
+  // Close WebSocket server
+  try {
+    const { getWebSocketServer } = await import('./ws');
+    const wss = getWebSocketServer?.();
+    wss?.close();
+  } catch {}
 
   const deadline = Date.now() + timeoutMs;
   while (activeRequestsCount > 0 && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
 
+  // Close DB pool
+  try {
+    const { closeDb } = await import('./db');
+    closeDb?.();
+  } catch {}
+
   if (activeRequestsCount > 0) {
     abortedRequests = activeRequestsCount;
-    logger.warn({ abortedRequests, timeoutMs }, `Shutdown deadline reached: forced shutdown with ${abortedRequests} aborted requests`);
+    logger.warn(
+      { aborted_requests: abortedRequests },
+      'forced shutdown after timeout with aborted requests',
+    );
   } else {
-    logger.info('All in-flight requests drained cleanly');
+    logger.info('all in-flight requests and batches drained cleanly');
   }
 
   const durationSeconds = (Date.now() - startTime) / 1000;
   serverMetrics.indexer_graceful_shutdown_duration_seconds = durationSeconds;
   logger.info(
-    {
-      durationSeconds,
-      metric: 'indexer_graceful_shutdown_duration_seconds',
-      value: durationSeconds,
-    },
-    `Graceful shutdown completed in ${durationSeconds.toFixed(2)}s`,
+    { duration_seconds: Number(durationSeconds.toFixed(2)) },
+    'clean shutdown completed',
   );
 
   return { abortedRequests, durationSeconds };
@@ -98,6 +159,7 @@ app.get('/healthz/live', (req: Request, res: Response) => {
       timestamp: new Date().toISOString(),
     });
   } catch (err: any) {
+    req.log?.error({ err }, 'liveness probe failed');
     res.status(500).json({ 
       status: 'error',
       error: err.message,
@@ -125,6 +187,7 @@ app.get('/healthz/ready', (req: Request, res: Response) => {
       timestamp: new Date().toISOString(),
     });
   } catch (err: any) {
+    req.log?.error({ err }, 'readiness probe failed');
     res.status(503).json({ 
       status: 'error',
       ready: false,
@@ -145,15 +208,16 @@ app.get('/health', (req: Request, res: Response) => {
     const ready = isReady();
     const healthSummary = getHealthResponse();
     
-    const statusCode = (health.isRunning && ready) ? 200 : 503;
+    const statusCode = healthSummary.status === 'unhealthy' ? 503 : 200;
     
     res.status(statusCode).json({
       success: statusCode === 200,
       status: healthSummary.status,
       ledger_lag: healthSummary.ledger_lag,
+      ledger_lag_seconds: healthSummary.ledger_lag_seconds,
       last_processed_ledger: healthSummary.last_processed_ledger,
       latest_network_ledger: healthSummary.latest_network_ledger,
-      ready,
+      ready: healthSummary.status !== 'unhealthy',
       poller: {
         isRunning: health.isRunning,
         consecutiveFailures: health.consecutiveFailures,
@@ -168,44 +232,12 @@ app.get('/health', (req: Request, res: Response) => {
       },
     });
   } catch (err: any) {
+    req.log?.error({ err }, 'health check failed');
     res.status(500).json({ 
       success: false, 
       status: 'error',
       error: err.message 
     });
-  }
-});
-
-app.get('/invoices', (req: Request, res: Response) => {
-  try {
-    const { status, freelancer, payer, funder } = req.query;
-    const filterPayer = (payer as string) || (funder as string);
-
-    const invoices = getInvoices({
-      status: status as string,
-      freelancer: freelancer as string,
-      payer: filterPayer,
-    });
-
-    res.json({ success: true, data: invoices });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-app.get('/invoice/:id', (req: Request, res: Response): void => {
-  try {
-    const { id } = req.params;
-    const invoice = getInvoiceById(id as string);
-    
-    if (!invoice) {
-      res.status(404).json({ success: false, error: 'Invoice not found' });
-      return;
-    }
-
-    res.json({ success: true, data: invoice });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
   }
 });
 

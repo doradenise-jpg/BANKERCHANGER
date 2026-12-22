@@ -6,6 +6,7 @@ import {
   softDeleteOldNotifications,
   archiveFailedDistributions,
   cleanupOldBlockchainEvents,
+  archiveOldBets,
 } from '../services/cron.service';
 import { withDistributedLock } from '../utils/distributedLock';
 
@@ -61,5 +62,14 @@ export function startCleanupCron(): void {
 
   cron.schedule('0 4 * * *', cleanupBlockchainEventsWithLock);
 
-  logger.info('Cleanup cron jobs scheduled (sessions/tokens: hourly, notifications: daily, distributions/blockchain-events: weekly/daily)');
+  // Monthly on the 1st at 05:00 — archive settled bets older than 12 months
+  // Lock TTL: 6 hours (longer than monthly interval margin)
+  const archiveOldBetsWithLock = withDistributedLock('archiveOldBets', 6 * 60 * 60, async () => {
+    const count = await archiveOldBets();
+    logger.info({ count }, 'archiveOldBets: completed');
+  });
+
+  cron.schedule('0 5 1 * *', archiveOldBetsWithLock);
+
+  logger.info('Cleanup cron jobs scheduled (sessions/tokens: hourly, notifications: daily, distributions/blockchain-events: weekly/daily, bets-archive: monthly)');
 }

@@ -63,6 +63,17 @@ cd indexer && npm install && npm run dev
 cd frontend && npm install && npm run dev
 ```
 
+### Workspace Checks
+
+Install dependencies in `backend/`, `indexer/`, and `frontend/` as shown above, then run these commands from the repository root:
+
+```bash
+npm test             # Run backend, indexer, and frontend tests sequentially
+npm run lint         # Lint all three subprojects
+npm run build        # Build all three subprojects
+npm run type-check   # Type-check all three subprojects
+```
+
 ## Contract Deployment
 
 Requires [Rust](https://rustup.rs/) and the [Stellar CLI](https://developers.stellar.org/docs/tools/developer-tools/cli/stellar-cli).
@@ -122,3 +133,20 @@ Automated deployment on main branch push. Full guide: [docs/STAGING_ENVIRONMENT.
 ## License
 
 MIT
+
+## Handsoff notes
+
+<!-- handsoff-issue-1030 -->
+- #1030: Implement `place_bet()` with pool updates and fee calculation
+
+<!-- handsoff-issue-1023 -->
+- #1023: Implement `create_market()` to deploy and register Market contracts
+
+<!-- handsoff-issue-1024 -->
+- #1024: Implement `register_oracle()` — add oracle to whitelist
+
+<!-- handsoff-issue-1039 -->
+- #1039: Implement `withdraw_fees()` — allow admin to claim treasury balance
+
+<!-- handsoff-issue-1040 -->
+- #1040: Implement `get_treasury_state()` — read treasury balance and total collected

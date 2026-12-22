@@ -1,10 +1,11 @@
 import { Router, Request, Response, NextFunction } from 'express';
-import { validate } from '../api/middleware/validate';
+import { validate } from '../middleware/validation.middleware';
 import { requireAuth } from '../middleware/auth.middleware';
-import { requireAdminJwt } from '../middleware/requireAdminJwt.middleware';
+import { requireAdmin } from '../middleware/admin.middleware';
 import { AppError } from '../utils/AppError';
 import { pool } from '../config/db';
 import { redis } from '../config/redis';
+import { dbConnections } from '../services/metrics.service';
 import {
   healthCheckQuery,
   systemDiagnosticsQuery,
@@ -161,6 +162,19 @@ const detailedHealthHandler = async (req: Request, res: Response, next: NextFunc
 
     const statusCode = overallStatus === 'healthy' ? 200 : 503;
 
+    dbConnections.set(
+      { state: 'total' },
+      pool.totalCount,
+    );
+    dbConnections.set(
+      { state: 'idle' },
+      pool.idleCount,
+    );
+    dbConnections.set(
+      { state: 'waiting' },
+      pool.waitingCount,
+    );
+
     res.status(statusCode).json({
       status: overallStatus,
       components: results,
@@ -173,8 +187,8 @@ const detailedHealthHandler = async (req: Request, res: Response, next: NextFunc
 };
 
 // Admin-gated detailed health endpoints
-router.get('/detailed', requireAdminJwt, detailedHealthHandler);
-router.get('/health/detailed', requireAdminJwt, detailedHealthHandler);
+router.get('/detailed', requireAdmin, detailedHealthHandler);
+router.get('/health/detailed', requireAdmin, detailedHealthHandler);
 
 /**
  * @swagger
@@ -198,7 +212,7 @@ router.get('/health/detailed', requireAdminJwt, detailedHealthHandler);
  *         description: Unknown component
  */
 router.get(
-  '/:component',
+  '/:component(database|redis|indexer|oracle)',
   requireAuth,
   validate(componentStatusParam, 'params'),
   async (req: Request, res: Response, next: NextFunction) => {
@@ -278,7 +292,7 @@ router.get(
 router.get(
   '/diagnostics',
   requireAuth,
-  requireAdminJwt,
+  requireAdmin,
   validate(systemDiagnosticsQuery, 'query'),
   async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -292,13 +306,17 @@ router.get(
 
       if (q.includeMetrics) {
         diagnostics.metrics = {
-          eventLoopLag: process.hrtime.bigint(),
+          eventLoopLag: Number(process.hrtime.bigint()),
           activeHandles: (process as any)._getActiveHandles?.()?.length ?? 0,
           activeRequests: (process as any)._getActiveRequests?.()?.length ?? 0,
         };
       }
 
       if (q.includeConnections) {
+        dbConnections.set({ state: 'total' }, pool.totalCount);
+        dbConnections.set({ state: 'idle' }, pool.idleCount);
+        dbConnections.set({ state: 'waiting' }, pool.waitingCount);
+
         diagnostics.connections = {
           database: {
             totalCount: pool.totalCount,

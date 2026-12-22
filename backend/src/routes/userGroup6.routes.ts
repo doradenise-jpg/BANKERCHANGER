@@ -11,9 +11,9 @@ import {
   updateRoleGroup6BodySchema,
   listUsersGroup6QuerySchema,
 } from '../schemas/userGroup6.schemas';
-import { validateBody, validateParams, validateQuery } from '../api/middleware/validate';
+import { validateBody, validateParams, validateQuery } from '../middleware/validation.middleware';
 import { requireAuth } from '../middleware/auth.middleware';
-import { requireAdminJwt } from '../middleware/requireAdminJwt.middleware';
+import { requireAdmin } from '../middleware/admin.middleware';
 import { rateLimit } from '../middleware/rate-limit.middleware';
 import { AppError } from '../utils/AppError';
 import { pool } from '../config/db';
@@ -51,7 +51,7 @@ router.get(
     try {
       const userId = (req as unknown as Record<string, unknown>).userId;
       const userRes = await pool.query(
-        'SELECT id, username, email, role, kyc_tier, created_at, updated_at FROM users WHERE id = $1',
+        'SELECT id, username, email, role, kyc_tier, created_at, updated_at FROM users WHERE id = $1 AND deleted_at IS NULL',
         [userId]
       );
 
@@ -134,7 +134,7 @@ router.patch(
       }
 
       const updateRes = await pool.query(
-        `UPDATE users SET ${setClauses.join(', ')} WHERE id = $1 RETURNING id, username, email, role, kyc_tier, updated_at`,
+        `UPDATE users SET ${setClauses.join(', ')} WHERE id = $1 AND deleted_at IS NULL RETURNING id, username, email, role, kyc_tier, updated_at`,
         values
       );
 
@@ -234,7 +234,7 @@ router.post(
  */
 router.patch(
   '/:id/role',
-  requireAdminJwt,
+  requireAdmin,
   validateParams(updateRoleGroup6ParamsSchema),
   validateBody(updateRoleGroup6BodySchema),
   async (req: Request, res: Response, next: NextFunction) => {
@@ -243,7 +243,7 @@ router.patch(
       const { role, reason } = req.body;
 
       const updateRes = await pool.query(
-        `UPDATE users SET role = $1, updated_at = NOW() WHERE id = $2 RETURNING id, username, email, role, updated_at`,
+        `UPDATE users SET role = $1, updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL RETURNING id, username, email, role, updated_at`,
         [role, id]
       );
 
@@ -299,7 +299,7 @@ router.patch(
  */
 router.get(
   '/',
-  requireAdminJwt,
+  requireAdmin,
   validateQuery(listUsersGroup6QuerySchema),
   async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -315,7 +315,7 @@ router.get(
       const limit = query.limit || 20;
       const offset = (page - 1) * limit;
 
-      const whereClauses: string[] = [];
+      const whereClauses: string[] = ['deleted_at IS NULL'];
       const values: unknown[] = [];
 
       if (query.role) {

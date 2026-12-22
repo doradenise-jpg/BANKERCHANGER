@@ -2,26 +2,40 @@
 
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
+import dynamic from 'next/dynamic';
 import { useMarket } from '../../../hooks/useMarket';
 import { MarketStatusBadge } from '../../../components/market/MarketStatusBadge';
 import { CountdownTimer } from '../../../components/ui/CountdownTimer';
 import { FighterCard } from '../../../components/market/FighterCard';
 import { OddsDisplay } from '../../../components/market/OddsDisplay';
-import { PoolBar } from '../../../components/market/PoolBar';
+import { ShareMarketButtons } from '../../../components/market/ShareMarketButtons';
 import { BetForm } from '../../../components/bet/BetForm';
-import { BetList } from '../../../components/bet/BetList';
 import { stellarExplorerUrl } from '../../../services/wallet';
 import { fetchBetsByMarket } from '../../../services/api';
-import { ClaimWinningsPanel } from '../../../components/market/ClaimWinningsPanel';
 import { useToast } from '../../../components/ui/ToastProvider';
 import { MarketDetailSkeleton } from '../../../components/market/MarketDetailSkeleton';
 import type { Bet } from '../../../types';
+import { useWalletStore } from '../../../store/walletStore';
+
+// Lazy-load heavy, client-only visualisation/list components to cut initial JS
+const MarketOddsBar = dynamic(
+  () => import('../../../components/market/MarketOddsBar').then((m) => m.MarketOddsBar),
+  { ssr: false },
+);
+const BetList = dynamic(
+  () => import('../../../components/bet/BetList').then((m) => m.BetList),
+  { ssr: false },
+);
+const ClaimWinningsPanel = dynamic(
+  () => import('../../../components/market/ClaimWinningsPanel').then((m) => m.ClaimWinningsPanel),
+  { ssr: false },
+);
 
 export default function MarketDetailContent({ market_id }: { market_id: string }): JSX.Element {
   const { market, isLoading, error, isNotFound } = useMarket(market_id);
   const [recentBets, setRecentBets] = useState<Bet[]>([]);
   const [betsLoading, setBetsLoading] = useState(false);
-  const walletAddress = useAppStore((s) => s.walletAddress);
+  const walletAddress = useWalletStore((s) => s.address);
   const toast = useToast();
 
   useEffect(() => {
@@ -39,7 +53,7 @@ export default function MarketDetailContent({ market_id }: { market_id: string }
     }
   }, [market_id, market?.status]);
 
-  if (isLoading) {
+  if (isLoading && !error) {
     return <MarketDetailSkeleton />;
   }
 
@@ -86,6 +100,13 @@ export default function MarketDetailContent({ market_id }: { market_id: string }
         </h1>
         <p className="text-sm text-gray-400">{market.venue}</p>
         <CountdownTimer targetDate={market.scheduled_at} label="Starts in" />
+        <ShareMarketButtons
+          fighterA={market.fighter_a}
+          fighterB={market.fighter_b}
+          oddsA={market.odds_a}
+          oddsB={market.odds_b}
+          url={`${process.env.NEXT_PUBLIC_BASE_URL || 'https://bankerchanger.com'}/markets/${market_id}`}
+        />
       </div>
 
       {/* Fighter cards side by side */}
@@ -105,13 +126,17 @@ export default function MarketDetailContent({ market_id }: { market_id: string }
       />
 
       {/* Pool proportion bar */}
-      <PoolBar
+      <MarketOddsBar
         pool_a={market.pool_a}
         pool_b={market.pool_b}
         pool_draw={market.pool_draw}
         fighter_a={market.fighter_a}
         fighter_b={market.fighter_b}
+        size="lg"
       />
+
+      {/* Odds movement over time */}
+      <OddsHistoryChart marketId={market_id} fighterA={market.fighter_a} fighterB={market.fighter_b} />
 
       {/* Main content grid */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">

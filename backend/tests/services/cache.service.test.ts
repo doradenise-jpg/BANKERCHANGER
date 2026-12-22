@@ -113,6 +113,24 @@ describe('Cache Service', () => {
       expect(redis.del).toHaveBeenCalledWith('market:1', 'market:2', 'market:3');
     });
 
+    describe('invalidateTag', () => {
+      it('deletes keys under the supplied tag namespace', async () => {
+        (redis.scan as jest.Mock).mockResolvedValue(['0', ['markets:list:open:1:20']]);
+        (redis.del as jest.Mock).mockResolvedValue(1);
+
+        await cache.invalidateTag('markets:list');
+
+        expect(redis.scan).toHaveBeenCalledWith(
+          '0',
+          'MATCH',
+          'markets:list:*',
+          'COUNT',
+          100,
+        );
+        expect(redis.del).toHaveBeenCalledWith('markets:list:open:1:20');
+      });
+    });
+
     it('should handle empty result set', async () => {
       (redis.scan as jest.Mock).mockResolvedValue(['0', []]);
 

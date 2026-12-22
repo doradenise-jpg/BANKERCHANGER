@@ -2,8 +2,44 @@ import type { Response } from 'express';
 import { pool } from '../config/db';
 import { logger } from '../utils/logger';
 import { getEnv } from '../config/env';
+import { AppError } from '../utils/AppError';
 
 const FETCH_SIZE = 500;
+
+export const USER_EXPORT_COLUMNS = ['email', 'wallet', 'created_at', 'bet_count'] as const;
+export type UserExportColumn = (typeof USER_EXPORT_COLUMNS)[number];
+
+const USER_EXPORT_COLUMN_SQL: Record<UserExportColumn, string> = {
+  email: 'u.email AS email',
+  wallet: 'u.stellar_address AS wallet',
+  created_at: 'u.created_at AS created_at',
+  bet_count: 'COALESCE(bet_counts.bet_count, 0) AS bet_count',
+};
+
+export function parseUserExportColumns(value: unknown): UserExportColumn[] {
+  if (value === undefined) return [...USER_EXPORT_COLUMNS];
+  if (typeof value !== 'string') {
+    throw AppError.badRequest('columns must be a comma-separated list');
+  }
+
+  const columns = value.split(',').map((column) => column.trim());
+  if (columns.length === 0 || columns.some((column) => !column)) {
+    throw AppError.badRequest('columns must be a comma-separated list');
+  }
+
+  const invalidColumns = columns.filter(
+    (column) => !USER_EXPORT_COLUMNS.includes(column as UserExportColumn),
+  );
+  if (invalidColumns.length > 0) {
+    throw AppError.badRequest(`Unsupported columns: ${invalidColumns.join(', ')}`);
+  }
+
+  if (new Set(columns).size !== columns.length) {
+    throw AppError.badRequest('columns must not contain duplicates');
+  }
+
+  return columns as UserExportColumn[];
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -114,6 +150,40 @@ export async function streamUsersExport(res: Response): Promise<void> {
     [],
     ['wallet_address', 'first_bet_at', 'total_bets', 'total_wagered'],
     (r) => csvRow([r.wallet_address, r.first_bet_at, r.total_bets, r.total_wagered]),
+    MAX_EXPORT_ROWS,
+  );
+}
+
+export async function streamRegisteredUsersExport(
+  res: Response,
+  columns: UserExportColumn[],
+): Promise<void> {
+  const { MAX_EXPORT_ROWS } = getEnv();
+  const { rows: countRows } = await pool.query('SELECT COUNT(*) AS count FROM users');
+
+  if (Number(countRows[0]?.count ?? 0) > MAX_EXPORT_ROWS) {
+    res.status(413).json({ error: 'Export too large' });
+    return;
+  }
+
+  const selectedColumns = columns.map((column) => USER_EXPORT_COLUMN_SQL[column]);
+  const header = [...columns];
+  const rowMapper = (row: Record<string, unknown>) => csvRow(columns.map((column) => row[column]));
+
+  startCsvStream(res, 'users.csv');
+  await pipeQueryToCsv(
+    res,
+    `SELECT ${selectedColumns.join(', ')}
+     FROM users u
+     LEFT JOIN (
+       SELECT bettor_address, COUNT(*) AS bet_count
+       FROM bets
+       GROUP BY bettor_address
+     ) bet_counts ON bet_counts.bettor_address = u.stellar_address
+     ORDER BY u.created_at, u.id`,
+    [],
+    header,
+    rowMapper,
     MAX_EXPORT_ROWS,
   );
 }

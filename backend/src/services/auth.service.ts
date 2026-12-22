@@ -2,7 +2,7 @@ import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import { randomUUID, createHash } from 'crypto';
 import { drizzle } from 'drizzle-orm/node-postgres';
-import { eq, and } from 'drizzle-orm';
+import { eq, and, isNull } from 'drizzle-orm';
 import * as schema from '../db/schema';
 import { encrypt, decrypt } from './crypto.service';
 import { generateSecret, generateQRCode, verifyToken } from './totp.service';
@@ -13,17 +13,9 @@ import { getEnv } from '../config/env';
 import { password_reset_tokens, users } from '../db/schema';
 import { AppError } from '../utils/AppError';
 import { logger } from '../utils/logger';
+import { jwtSigningSecret, verifyJwtWithSecrets } from './jwt-secrets.service';
 
 const env = getEnv();
-const JWT_SECRET = env.JWT_SECRET;
-// Per-token-type secrets — each falls back to JWT_SECRET so deployments that
-// haven't set the new env vars keep working, but configuring them distinctly
-// means a leaked access token secret can't be used to forge refresh, temp-2FA,
-// or password-reset tokens (and vice versa).
-const JWT_ACCESS_SECRET = env.JWT_ACCESS_SECRET || JWT_SECRET;
-const JWT_REFRESH_SECRET = env.JWT_REFRESH_SECRET || JWT_SECRET;
-const JWT_TEMP_SECRET = env.JWT_TEMP_SECRET || JWT_SECRET;
-const JWT_RESET_SECRET = env.JWT_RESET_SECRET || JWT_SECRET;
 const JWT_EXPIRES_IN = env.JWT_EXPIRES_IN || '15m';
 const REFRESH_EXPIRES_IN = env.REFRESH_EXPIRES_IN || '7d';
 const VERIFY_EMAIL_URL = env.VERIFY_EMAIL_URL || 'http://localhost:3001/auth/verify-email';
@@ -67,66 +59,36 @@ function signAccess(
   passwordVersion: number = 0,
 ): string {
   return jwt.sign(
-    {
-      sub: userId,
-      type: 'access',
-      sv: sessionVersion,
-      password_version: passwordVersion,
-      pv: passwordVersion,
-      ...(role && { role }),
-    },
-    JWT_ACCESS_SECRET,
+    { sub: userId, type: 'access', sv: sessionVersion, ...(role && { role }) },
+    jwtSigningSecret('access'),
     { expiresIn: JWT_EXPIRES_IN } as jwt.SignOptions,
   );
 }
 
 export function createActivityFeedToken(): string {
   return jwt.sign(
-    {
-      sub: 'public-market-feed',
-      type: 'ws_activity',
-      scope: 'market_activity:read',
-    },
-    JWT_ACCESS_SECRET,
-    { expiresIn: '5m' } as jwt.SignOptions,
-  );
-}
-
-function signRefresh(userId: string, sessionVersion: number, passwordVersion: number = 0): string {
-  return jwt.sign(
-    { sub: userId, type: 'refresh', sv: sessionVersion, pv: passwordVersion, iat: Math.floor(Date.now() / 1000) },
-    JWT_REFRESH_SECRET,
+    { sub: userId, type: 'refresh', sv: sessionVersion },
+    jwtSigningSecret('refresh'),
     { expiresIn: REFRESH_EXPIRES_IN } as jwt.SignOptions,
   );
 }
 
 function signTemp(userId: string): string {
-  return jwt.sign({ sub: userId, type: 'temp_2fa' }, JWT_TEMP_SECRET, {
+  return jwt.sign({ sub: userId, type: 'temp_2fa' }, jwtSigningSecret('temp_2fa'), {
     expiresIn: TEMP_TOKEN_EXPIRES_IN,
   } as jwt.SignOptions);
 }
 
 function signReset(userId: string): string {
-  return jwt.sign({ sub: userId, type: 'password_reset' }, JWT_RESET_SECRET, {
+  return jwt.sign({ sub: userId, type: 'password_reset' }, jwtSigningSecret('password_reset'), {
     expiresIn: RESET_TOKEN_EXPIRES_IN,
   } as jwt.SignOptions);
-}
-
-/** Returns the signing/verification secret for a given token `type` claim. */
-function secretForType(type: string): string {
-  switch (type) {
-    case 'access': return JWT_ACCESS_SECRET;
-    case 'refresh': return JWT_REFRESH_SECRET;
-    case 'temp_2fa': return JWT_TEMP_SECRET;
-    case 'password_reset': return JWT_RESET_SECRET;
-    default: return JWT_SECRET;
-  }
 }
 
 export function verifyJwt(token: string, expectedType: string): jwt.JwtPayload {
   let payload: jwt.JwtPayload;
   try {
-    payload = jwt.verify(token, secretForType(expectedType)) as jwt.JwtPayload;
+    payload = verifyJwtWithSecrets(token, expectedType as 'access' | 'refresh' | 'temp_2fa' | 'password_reset');
   } catch (err) {
     if (err instanceof jwt.TokenExpiredError) {
       throw new AppError(401, 'Token has expired');
@@ -253,7 +215,7 @@ async function revokeRefreshToken(token: string): Promise<void> {
 
 export async function isEmailVerified(userId: string): Promise<boolean> {
   const user = await db.query.users.findFirst({
-    where: eq(users.id, userId),
+    where: and(eq(users.id, userId), isNull(users.deleted_at)),
   });
   return !!user?.email_verified;
 }
@@ -315,7 +277,7 @@ export async function login(
   password: string,
 ): Promise<{ accessToken: string; refreshToken: string } | { requires2FA: true; tempToken: string }> {
   const user = await db.query.users.findFirst({
-    where: eq(users.email, email),
+    where: and(eq(users.email, email), isNull(users.deleted_at)),
   });
   if (!user) throw new AppError(401, 'Invalid credentials');
 
@@ -366,7 +328,7 @@ export async function refreshAccessToken(refreshToken: string): Promise<{ access
   if (!active) throw new AppError(401, 'Refresh token has been revoked');
 
   const user = await db.query.users.findFirst({
-    where: eq(users.id, userId),
+    where: and(eq(users.id, userId), isNull(users.deleted_at)),
   });
   if (!user) throw new AppError(401, 'Invalid session');
 
@@ -419,7 +381,7 @@ export async function logout(refreshToken: string): Promise<void> {
  */
 export async function forgotPassword(email: string): Promise<void> {
   const user = await db.query.users.findFirst({
-    where: eq(users.email, email),
+    where: and(eq(users.email, email), isNull(users.deleted_at)),
   });
 
   // No user → do nothing but don't reveal that fact to the caller
@@ -459,7 +421,7 @@ export async function resetPassword(token: string, newPassword: string): Promise
 
   const userId = payload.sub as string;
   const user = await db.query.users.findFirst({
-    where: eq(users.id, userId),
+    where: and(eq(users.id, userId), isNull(users.deleted_at)),
   });
   if (!user) throw new AppError(400, 'Invalid or expired reset token');
 
@@ -504,7 +466,7 @@ export async function resetPassword(token: string, newPassword: string): Promise
     session_version: newVersion,
     password_version: newPasswordVersion,
     updated_at: new Date(),
-  }).where(eq(users.id, userId));
+  }).where(and(eq(users.id, userId), isNull(users.deleted_at)));
 
   // 7. Write tombstones to Redis so in-flight tokens are rejected immediately
   await blockOldSessions(userId, oldVersion);
@@ -520,7 +482,7 @@ export async function changePassword(
   newPassword: string,
 ): Promise<{ accessToken: string; refreshToken: string }> {
   const user = await db.query.users.findFirst({
-    where: eq(users.id, userId),
+    where: and(eq(users.id, userId), isNull(users.deleted_at)),
   });
   if (!user) throw new AppError(404, 'User not found');
 
@@ -538,7 +500,7 @@ export async function changePassword(
     session_version: newSessionVersion,
     password_version: newPasswordVersion,
     updated_at: new Date(),
-  }).where(eq(users.id, userId));
+  }).where(and(eq(users.id, userId), isNull(users.deleted_at)));
 
   await blockOldSessions(userId, oldSessionVersion);
   await blockOldPasswordVersions(userId, oldPasswordVersion);
@@ -559,7 +521,7 @@ export async function setup2FA(
   userId: string,
 ): Promise<{ qrCode: string; secret: string }> {
   const user = await db.query.users.findFirst({
-    where: eq(users.id, userId),
+    where: and(eq(users.id, userId), isNull(users.deleted_at)),
   });
   if (!user) throw new AppError(404, 'User not found');
   if (user.two_factor_enabled) throw new AppError(400, '2FA already enabled');
@@ -570,7 +532,7 @@ export async function setup2FA(
   await db.update(users).set({
     two_factor_secret: encryptedSecret,
     updated_at: new Date(),
-  }).where(eq(users.id, userId));
+  }).where(and(eq(users.id, userId), isNull(users.deleted_at)));
 
   const qrCode = await generateQRCode(otpauthUrl);
   return { qrCode, secret };
@@ -579,7 +541,7 @@ export async function setup2FA(
 /** Step 2: confirm OTP to activate 2FA */
 export async function enable2FA(userId: string, otp: string): Promise<void> {
   const user = await db.query.users.findFirst({
-    where: eq(users.id, userId),
+    where: and(eq(users.id, userId), isNull(users.deleted_at)),
   });
   if (!user) throw new AppError(404, 'User not found');
   if (user.two_factor_enabled) throw new AppError(400, '2FA already enabled');
@@ -591,13 +553,13 @@ export async function enable2FA(userId: string, otp: string): Promise<void> {
   await db.update(users).set({
     two_factor_enabled: true,
     updated_at: new Date(),
-  }).where(eq(users.id, userId));
+  }).where(and(eq(users.id, userId), isNull(users.deleted_at)));
 }
 
 /** Disable 2FA — requires current OTP */
 export async function disable2FA(userId: string, otp: string): Promise<void> {
   const user = await db.query.users.findFirst({
-    where: eq(users.id, userId),
+    where: and(eq(users.id, userId), isNull(users.deleted_at)),
   });
   if (!user) throw new AppError(404, 'User not found');
   if (!user.two_factor_enabled) throw new AppError(400, '2FA is not enabled');
@@ -609,7 +571,7 @@ export async function disable2FA(userId: string, otp: string): Promise<void> {
     two_factor_enabled: false,
     two_factor_secret: null,
     updated_at: new Date(),
-  }).where(eq(users.id, userId));
+  }).where(and(eq(users.id, userId), isNull(users.deleted_at)));
 }
 
 /** Second-step login: verify OTP from temp token, issue final JWT pair */
@@ -621,7 +583,7 @@ export async function verify2FA(
   const userId = payload.sub as string;
 
   const user = await db.query.users.findFirst({
-    where: eq(users.id, userId),
+    where: and(eq(users.id, userId), isNull(users.deleted_at)),
   });
   if (!user || !user.two_factor_enabled || !user.two_factor_secret) {
     throw new AppError(401, 'Invalid session');

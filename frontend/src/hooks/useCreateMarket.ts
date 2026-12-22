@@ -2,9 +2,13 @@ import { useState, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import { nativeToScVal, Address, xdr } from '@stellar/stellar-sdk';
 import type { TxStatus } from '../types';
-import type { CreateMarketParams } from '../services/wallet';
-import { buildContractTransaction, submitTransaction, NETWORK_PASSPHRASE } from '../../lib/stellar';
-import { getConnectedAddress } from '../services/wallet';
+import {
+  type CreateMarketParams,
+  buildContractTransaction,
+  submitTransaction,
+  getConnectedAddress,
+  signTransactionWithActiveWallet,
+} from '../services/wallet';
 import { xlmToStroops } from '../utils/xlmToStroops';
 
 export interface UseCreateMarketResult {
@@ -98,13 +102,8 @@ export function useCreateMarket(): UseCreateMarketResult {
         buildArgs(params),
       );
 
-      // 2. Sign with Freighter
-      const freighter = (window as any).freighter;
-      if (!freighter) throw new Error('Freighter not installed');
-
-      const { signedTxXdr } = await freighter.signTransaction(preparedXdr, {
-        networkPassphrase: NETWORK_PASSPHRASE,
-      });
+      // 2. Sign with the connected wallet
+      const signedTxXdr = await signTransactionWithActiveWallet(preparedXdr);
 
       // 3. Submit and poll
       const hash = await submitTransaction(signedTxXdr);

@@ -28,6 +28,10 @@ export type OutcomeString = NonNullable<ApiMarket['outcome']>;
 export type BetSide = NonNullable<ApiBet['side']>;
 
 export type Bet = ApiBet;
+
+/** Optimistic bets (inserted before the chain confirms) carry a negative id. See usePlaceBet. */
+export const isPendingBet = (bet: Bet): boolean => bet.id < 0;
+
 export type Portfolio = $Required<components['schemas']['Portfolio']>;
 export type MarketStats = $Required<components['schemas']['MarketStats']>;
 
@@ -150,4 +154,7 @@ export interface UserNotification {
 }
 export interface MyLeaderboardRank {
   rank: number;
+  score?: number;
+  xp?: number;
+  winRate?: number;
 }

@@ -13,7 +13,7 @@ extern crate std;
 mod tests;
 
 use soroban_sdk::{
-    contract, contractclient, contractimpl, token, Address, BytesN, Env, Map, Symbol, Vec,
+    contract, contractclient, contractimpl, contracttype, token, Address, BytesN, Env, Map, String, Symbol, Vec,
 };
 
 use boxmeout_shared::{
@@ -32,22 +32,26 @@ const STATE: &str = "STATE";
 /// other bettor's bets (see issue #255).
 const BET_PREFIX: &str = "BET";
 const BETTOR_LIST: &str = "BETTOR_LIST";
+const REFUND_RESERVE: &str = "REFUND_RESERVE";
 const FACTORY: &str = "FACTORY";
 const CONFIG: &str = "CONFIG";
 const TREASURY: &str = "TREASURY";
+const FEE_COLLECTED: &str = "FEE_COLLECTED";
 /// Reentrancy guard — set true while a claim/refund transfer is in flight
 const CLAIMING: &str = "CLAIMING";
 /// Emergency pause — when true all fund-moving operations are blocked
 const PAUSED: &str = "PAUSED";
 /// Pending oracle reports for 2-of-3 consensus
 const PENDING_REPORTS: &str = "PENDING_REPORTS";
-const REPORT_TTL: u64 = 172_800;
 /// Ledger number at which the dispute cooldown window expires for a ResolutionPending market.
 /// Written when consensus is reached and cleared when finalize_resolution completes.
 const COOLDOWN_END_LEDGER: &str = "COOLDOWN_END";
+/// Unix timestamp at which the dispute cooldown expires.
+const COOLDOWN_END_TIMESTAMP: &str = "COOLDOWN_END_TIMESTAMP";
 /// Default dispute cooldown in ledgers when market config does not specify one.
-/// 720 ledgers × ~5 s/ledger ≈ 1 hour.
 const DEFAULT_DISPUTE_COOLDOWN_LEDGERS: u32 = 720;
+/// Default dispute cooldown in seconds when market config does not specify one.
+const DEFAULT_DISPUTE_COOLDOWN_SECS: u64 = 3_600;
 /// Total LP shares outstanding for this market pool
 const LP_TOTAL_SHARES: &str = "LP_TOTAL_SHARES";
 /// Prefix for per-provider LP position: (LP_PREFIX, provider) -> LiquidityPosition
@@ -66,6 +70,8 @@ pub const EXPIRY_GRACE_PERIOD: u64 = 86_400;
 // ─── Storage TTL Constants ────────────────────────────────────────────────────
 /// Maximum TTL for market data (30 days in ledger entries)
 const MAX_TTL: u32 = 2_592_000;
+/// Minimum persistent TTL retained after resolution for bettors to claim.
+pub const CLAIM_WINDOW_LEDGERS: u32 = 2_000_000;
 /// Maximum age for unresolved oracle reports before stale entries are pruned.
 const REPORT_TTL: u64 = 172_800;
 
@@ -77,12 +83,44 @@ pub trait FactoryInterface {
     fn is_paused(env: Env) -> bool;
     /// Returns the registered admin address of the factory.
     fn get_admin(env: Env) -> Address;
+    fn market_cancelled(env: Env, market: Address, market_id: u64) -> Result<(), ContractError>;
 }
 
 // ─── Cross-contract client for treasury fee deposits ─────────────────────────
 #[contractclient(name = "TreasuryClient")]
 pub trait TreasuryInterface {
     fn deposit(env: Env, fee_amount: i128) -> Result<(), ContractError>;
+}
+
+/// One leg of a bet slip submitted through `place_bets`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BetOrder {
+    pub side: BetSide,
+    pub amount: i128,
+    pub min_shares_out: i128,
+}
+
+/// Upper bound on legs per slip so one invocation stays within Soroban resource limits.
+const MAX_BETS_PER_SLIP: u32 = 10;
+
+/// Public read-only view of a market.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MarketStateView {
+    pub match_id: String,
+    pub fighter_a: String,
+    pub fighter_b: String,
+    pub status: MarketStatus,
+    pub scheduled_at: u64,
+    pub pool_a: i128,
+    pub pool_b: i128,
+    pub pool_draw: i128,
+    pub outcome: OptionalOutcome,
+    pub total_pool: i128,
+    pub fee_bps: u32,
+    pub venue: String,
+    pub title_fight: bool,
 }
 
 #[contract]
@@ -146,6 +184,72 @@ impl Market {
             .extend_ttl(&key, MAX_TTL, MAX_TTL);
     }
 
+    fn bettor_list(env: &Env) -> Vec<Address> {
+        env.storage()
+            .persistent()
+            .get(&BETTOR_LIST)
+            .unwrap_or_else(|| Vec::new(env))
+    }
+
+    fn refund_reserve(env: &Env) -> Result<i128, ContractError> {
+        if let Some(amount) = env.storage().persistent().get(&REFUND_RESERVE) {
+            return Ok(amount);
+        }
+        // Existing markets may already have bets recorded before the reserve was added.
+        Self::bettor_list(env).iter().try_fold(0i128, |total, bettor| {
+            Self::load_bets(env, &bettor)
+                .iter()
+                .filter(|bet| !bet.claimed)
+                .try_fold(total, |total, bet| {
+                    total.checked_add(bet.amount).ok_or(ContractError::ArithmeticOverflow)
+                })
+        })
+    }
+
+    fn refund_all_bettors(env: &Env) -> Result<Vec<(Address, i128)>, ContractError> {
+        let mut refunds = Vec::new(env);
+        for bettor in Self::bettor_list(env).iter() {
+            let mut amount = 0i128;
+            let mut updated_bets = Vec::new(env);
+            for mut bet in Self::load_bets(env, &bettor).iter() {
+                if !bet.claimed {
+                    amount = amount
+                        .checked_add(bet.amount)
+                        .ok_or(ContractError::ArithmeticOverflow)?;
+                    bet.claimed = true;
+                }
+                updated_bets.push_back(bet);
+            }
+            if amount > 0 {
+                Self::save_bets(env, &bettor, &updated_bets);
+                refunds.push_back((bettor, amount));
+            }
+        }
+
+        if !refunds.is_empty() {
+            let token: Address = env
+                .storage()
+                .persistent()
+                .get(&TOKEN)
+                .ok_or(ContractError::InvalidMarketParameters)?;
+            let client = token::Client::new(env, &token);
+            let market = env.current_contract_address();
+            for (bettor, amount) in refunds.iter() {
+                client.transfer(&market, &bettor, &amount);
+            }
+        }
+        Ok(refunds)
+    }
+
+    fn check_bet_token(env: &Env, token: &Address) -> Result<(), ContractError> {
+        if let Some(stored_token) = env.storage().persistent().get::<_, Address>(&TOKEN) {
+            if stored_token != *token {
+                return Err(ContractError::InvalidMarketParameters);
+            }
+        }
+        Ok(())
+    }
+
     fn exceeds_bet_share_cap(user_total: i128, pool_total: i128, cap_bps: u32) -> bool {
         if pool_total <= 0 {
             return false;
@@ -184,12 +288,30 @@ impl Market {
 
     /// Extend TTL on market data entries to prevent premature expiration.
     fn extend_market_ttl(env: &Env) {
+        env.storage().instance().extend_ttl(MAX_TTL, MAX_TTL);
         env.storage()
             .persistent()
             .extend_ttl(&STATE, MAX_TTL, MAX_TTL);
         env.storage()
             .persistent()
             .extend_ttl(&BETTOR_LIST, MAX_TTL, MAX_TTL);
+        for key in [FACTORY, TREASURY, TOKEN, REFUND_RESERVE] {
+            if env.storage().persistent().has(&key) {
+                env.storage().persistent().extend_ttl(&key, MAX_TTL, MAX_TTL);
+            }
+        }
+    }
+
+    fn extend_claim_ttl(env: &Env, bettor: &Address) {
+        env.storage()
+            .persistent()
+            .extend_ttl(&STATE, CLAIM_WINDOW_LEDGERS, CLAIM_WINDOW_LEDGERS);
+        let key = Self::bet_key(env, bettor);
+        if env.storage().persistent().has(&key) {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, CLAIM_WINDOW_LEDGERS, CLAIM_WINDOW_LEDGERS);
+        }
     }
 
     /// Extends the TTL of all persistent share and market entries by CLAIM_WINDOW_LEDGERS upon resolution.
@@ -313,6 +435,7 @@ impl Market {
             tier: market_tier,
         };
         env.storage().persistent().set(&STATE, &state);
+        env.storage().persistent().set(&REFUND_RESERVE, &0i128);
         env.storage().persistent().set(&FACTORY, &factory);
         env.storage().persistent().set(&TREASURY, &treasury);
         env.storage()
@@ -426,35 +549,41 @@ impl Market {
                 BetSide::FighterB => 1,
                 BetSide::Draw => 2,
             };
-            if let Some((shares_out, impact_bps)) = boxmeout_shared::amm::compute_odds(
+            let (shares_out, impact_bps) = boxmeout_shared::amm::compute_odds(
                 state.pool_a,
                 state.pool_b,
                 state.pool_draw,
                 amount,
                 side_byte,
-            ) {
-                // Tier-aware slippage check.
-                if !boxmeout_shared::amm::check_tier_slippage(tier_byte, state.total_pool, impact_bps) {
-                    return Err(ContractError::SlippageExceeded);
-                }
-                if shares_out < min_shares_out {
-                    return Err(ContractError::SlippageExceeded);
-                }
-                // Emit real-time odds update for frontend
-                // Note: state.pool_* values are the CURRENT (pre-bet) pool sizes
-                boxmeout_shared::emit_odds_computed(
-                    &env,
-                    state.market_id,
-                    state.pool_a,
-                    state.pool_b,
-                    state.pool_draw,
-                    shares_out,
-                    impact_bps,
-                );
+            )
+            .ok_or(ContractError::ZeroSharesAllocated)?;
+            // Tier-aware slippage check.
+            if !boxmeout_shared::amm::check_tier_slippage(tier_byte, state.total_pool, impact_bps) {
+                return Err(ContractError::SlippageExceeded);
             }
+            if shares_out < min_shares_out {
+                return Err(ContractError::SlippageExceeded);
+            }
+            // Emit real-time odds update for frontend
+            // Note: state.pool_* values are the CURRENT (pre-bet) pool sizes
+            boxmeout_shared::emit_odds_computed(
+                &env,
+                state.market_id,
+                state.pool_a,
+                state.pool_b,
+                state.pool_draw,
+                shares_out,
+                impact_bps,
+            );
         }
 
+        Self::check_bet_token(&env, &token)?;
+        let reserve = Self::refund_reserve(&env)?
+            .checked_add(amount)
+            .ok_or(ContractError::ArithmeticOverflow)?;
+
         // ── EFFECTS ───────────────────────────────────────────────────────────
+        env.storage().persistent().set(&REFUND_RESERVE, &reserve);
         let mut new_state = state.clone();
         match side {
             BetSide::FighterA => new_state.pool_a += amount,
@@ -490,6 +619,7 @@ impl Market {
         let is_first_bet = bets.is_empty();
         bets.push_back(bet.clone());
         Self::save_bets(&env, &bettor, &bets);
+        Self::extend_claim_ttl(&env, &bettor);
 
         if is_first_bet {
             let mut bettor_list: Vec<Address> = env
@@ -510,22 +640,8 @@ impl Market {
 
         // ── INTERACTIONS ──────────────────────────────────────────────────────
         let token_client = token::Client::new(&env, &token);
+        // Keep the full stake in escrow until settlement so cancellation can refund it.
         token_client.transfer(&bettor, &env.current_contract_address(), &amount);
-
-        // Platform fee routing to Treasury (Issue #636)
-        let fee_amount = if new_state.config.fee_bps > 0 {
-            amount.checked_mul(new_state.config.fee_bps as i128).unwrap_or(0) / 10_000
-        } else {
-            0
-        };
-
-        if fee_amount > 0 {
-            if let Some(treasury) = env.storage().persistent().get::<_, Address>(&TREASURY) {
-                // Route fees to treasury (no direct token transfers to admin address)
-                token_client.transfer(&env.current_contract_address(), &treasury, &fee_amount);
-                let _ = TreasuryClient::new(&env, &treasury).try_deposit(&fee_amount);
-            }
-        }
 
         boxmeout_shared::emit_bet_placed_with_odds(
             &env,
@@ -589,7 +705,7 @@ impl Market {
         if !pools_were_zero {
             let max_bps = boxmeout_shared::amm::tier_params(tier_byte)
                 .map(|p| p.max_slippage_bps)
-                .unwrap_or(MAX_SLIPPAGE_BPS);
+                .unwrap_or(3_000);
             boxmeout_shared::emit_slippage_checked(
                 &env,
                 new_state.market_id,
@@ -610,6 +726,45 @@ impl Market {
         }
 
         Ok(bet)
+    }
+
+    // =========================================================================
+    // PLACE BETS (BET SLIP) — fund-moving
+    // =========================================================================
+    /// Places several bets for one bettor in a single invocation, so the bettor
+    /// signs once for the whole slip.
+    ///
+    /// Each leg runs the full `place_bet` checks and state updates in order.
+    /// Soroban reverts the whole invocation if any leg returns an error, so the
+    /// slip is all-or-nothing.
+    ///
+    /// # Errors
+    /// - `InvalidAmount`: slip is empty or has more than `MAX_BETS_PER_SLIP` legs
+    /// - Any error returned by `place_bet` for a leg
+    pub fn place_bets(
+        env: Env,
+        bettor: Address,
+        orders: Vec<BetOrder>,
+        token: Address,
+    ) -> Result<Vec<BetRecord>, ContractError> {
+        bettor.require_auth();
+        if orders.is_empty() || orders.len() > MAX_BETS_PER_SLIP {
+            return Err(ContractError::InvalidAmount);
+        }
+
+        let mut records = Vec::new(&env);
+        for order in orders.iter() {
+            let record = Self::place_bet(
+                env.clone(),
+                bettor.clone(),
+                order.side,
+                order.amount,
+                token.clone(),
+                order.min_shares_out,
+            )?;
+            records.push_back(record);
+        }
+        Ok(records)
     }
 
     // =========================================================================
@@ -658,6 +813,14 @@ impl Market {
             .and_then(|v| v.checked_add(amount_draw))
             .ok_or(ContractError::InsufficientAmount)?;
 
+        Self::check_bet_token(&env, &token)?;
+
+        // Give callers a clear contract error before attempting the transfer.
+        let caller_balance = token::Client::new(&env, &token).balance(&provider);
+        if caller_balance < total_in {
+            return Err(ContractError::InsufficientSeedLiquidity);
+        }
+
         // Compute LP shares to mint
         let total_shares: i128 = env.storage().persistent()
             .get(&LP_TOTAL_SHARES)
@@ -696,6 +859,9 @@ impl Market {
             entered_at: env.ledger().timestamp(),
         };
         Self::save_lp_position(&env, &provider, &position);
+        if !env.storage().persistent().has(&TOKEN) {
+            env.storage().persistent().set(&TOKEN, &token);
+        }
         Self::extend_market_ttl(&env);
 
         // ── INTERACTIONS ──────────────────────────────────────────────────────
@@ -782,6 +948,15 @@ impl Market {
             lp_shares_to_burn,
         );
 
+        Self::check_bet_token(&env, &token)?;
+        let payout = total_out.saturating_add(fees_claimed);
+        let token_client = token::Client::new(&env, &token);
+        let market = env.current_contract_address();
+        let reserve = Self::refund_reserve(&env)?;
+        if reserve > 0 && token_client.balance(&market).saturating_sub(payout) < reserve {
+            return Err(ContractError::InsufficientBalance);
+        }
+
         // ── EFFECTS ───────────────────────────────────────────────────────────
         state.pool_a = state.pool_a.saturating_sub(withdraw_a);
         state.pool_b = state.pool_b.saturating_sub(withdraw_b);
@@ -804,10 +979,8 @@ impl Market {
         Self::extend_market_ttl(&env);
 
         // ── INTERACTIONS ──────────────────────────────────────────────────────
-        let payout = total_out.saturating_add(fees_claimed);
         if payout > 0 {
-            let token_client = token::Client::new(&env, &token);
-            token_client.transfer(&env.current_contract_address(), &provider, &payout);
+            token_client.transfer(&market, &provider, &payout);
         }
 
         boxmeout_shared::emit_liquidity_removed(
@@ -894,6 +1067,9 @@ impl Market {
             return Err(ContractError::NotOracle);
         }
 
+        // Expired reports must not block a fresh oracle round or influence consensus.
+        Self::prune_stale_reports(&env);
+
         // Look up the whitelisted raw public key for this oracle address.
         // This is the authoritative 32-byte Ed25519 key registered by the admin.
         let whitelisted_pub_key: BytesN<32> =
@@ -905,6 +1081,22 @@ impl Market {
         }
 
         if report.outcome == Outcome::Draw && !Self::get_allow_draw(&env) {
+            // Draw was disabled, but the oracle reports a draw outcome.
+            // If any draw-pool bets exist those funds must not be locked forever,
+            // so we cancel the market immediately so all bettors can claim refunds.
+            if state.pool_draw > 0 {
+                state.status = MarketStatus::Cancelled;
+                Self::save_state(&env, &state);
+                Self::extend_market_ttl(&env);
+                boxmeout_shared::emit_market_cancelled(
+                    &env,
+                    state.market_id,
+                    oracle,
+                    soroban_sdk::String::from_str(&env, "draw_disabled_outcome_refund"),
+                    env.ledger().timestamp(),
+                );
+                return Ok(());
+            }
             return Err(ContractError::DrawNotAllowed);
         }
 
@@ -963,7 +1155,7 @@ impl Market {
 
         // Store this report
         pending.set(oracle.clone(), report.clone());
-        env.storage().persistent().set(&PENDING_REPORTS, &pending);
+        Self::save_pending_reports(&env, &pending);
 
         // Count matching and conflicting reports
         let mut matching_count = 1u32;
@@ -1030,6 +1222,12 @@ impl Market {
             };
 
             let cooldown_end_ledger = env.ledger().sequence().saturating_add(cooldown);
+            let cooldown_secs = if state.config.dispute_cooldown_secs > 0 {
+                state.config.dispute_cooldown_secs
+            } else {
+                DEFAULT_DISPUTE_COOLDOWN_SECS
+            };
+            let cooldown_end_timestamp = env.ledger().timestamp().saturating_add(cooldown_secs);
 
             state.status = MarketStatus::ResolutionPending;
             state.oracle_used = OptionalOracleRole::Some(OracleRole::Primary);
@@ -1041,9 +1239,12 @@ impl Market {
             env.storage()
                 .persistent()
                 .set(&COOLDOWN_END_LEDGER, &cooldown_end_ledger);
+            env.storage()
+                .persistent()
+                .set(&COOLDOWN_END_TIMESTAMP, &cooldown_end_timestamp);
 
             // Clear pending reports — they are no longer needed.
-            env.storage().persistent().set(&PENDING_REPORTS, &Map::<Address, OracleReport>::new(&env));
+            Self::save_pending_reports(&env, &Map::new(&env));
 
             // Emit consensus_reached first so subscribers can correlate.
             boxmeout_shared::emit_consensus_reached(
@@ -1059,7 +1260,7 @@ impl Market {
             boxmeout_shared::emit_market_resolution_pending(
                 &env,
                 state.market_id,
-                outcome_byte as u8,
+                outcome_byte,
                 cooldown_end_ledger,
             );
         } else if conflicting_count > 0 && matching_count == 1 {
@@ -1070,10 +1271,31 @@ impl Market {
         Ok(())
     }
 
+    fn save_pending_reports(env: &Env, reports: &Map<Address, OracleReport>) {
+        let storage = env.storage().persistent();
+        storage.set(&PENDING_REPORTS, reports);
+        storage.extend_ttl(&PENDING_REPORTS, MAX_TTL, MAX_TTL);
+    }
+
     /// Removes stale pending oracle reports older than REPORT_TTL.
-    ///
-    /// Intended for admin cleanup when a previous resolution round stalls and
-    /// newer reports need to be accepted again.
+    fn prune_stale_reports(env: &Env) -> u32 {
+        let pending: Map<Address, OracleReport> = env.storage().persistent()
+            .get(&PENDING_REPORTS).unwrap_or_else(|| Map::new(env));
+        let now = env.ledger().timestamp();
+        let mut retained: Map<Address, OracleReport> = Map::new(env);
+        let mut cleared = 0u32;
+        for (oracle, report) in pending.iter() {
+            if now.saturating_sub(report.submitted_at) >= REPORT_TTL {
+                cleared += 1;
+            } else {
+                retained.set(oracle, report);
+            }
+        }
+        Self::save_pending_reports(env, &retained);
+        cleared
+    }
+
+    /// Admin cleanup entry point retained for operational visibility.
     pub fn clear_stale_reports(env: Env, admin: Address) -> Result<u32, ContractError> {
         admin.require_auth();
         let factory: Address = env
@@ -1084,25 +1306,7 @@ impl Market {
             return Err(ContractError::NotAdmin);
         }
 
-        let mut pending: Map<Address, OracleReport> = env.storage()
-            .persistent()
-            .get(&PENDING_REPORTS)
-            .unwrap_or_else(|| Map::new(&env));
-
-        let now = env.ledger().timestamp();
-        let mut retained: Map<Address, OracleReport> = Map::new(&env);
-        let mut cleared_count = 0u32;
-
-        for (oracle, report) in pending.iter() {
-            if now.saturating_sub(report.submitted_at) >= REPORT_TTL {
-                cleared_count += 1;
-            } else {
-                retained.set(oracle, report);
-            }
-        }
-
-        env.storage().persistent().set(&PENDING_REPORTS, &retained);
-        Ok(cleared_count)
+        Ok(Self::prune_stale_reports(&env))
     }
 
     // =========================================================================
@@ -1149,6 +1353,7 @@ impl Market {
         if state.status != MarketStatus::Resolved {
             return Err(ContractError::MarketNotResolved);
         }
+        Self::extend_claim_ttl(&env, &bettor);
 
         let winning_outcome = match state.outcome.clone() {
             OptionalOutcome::Some(o) => o,
@@ -1199,6 +1404,8 @@ impl Market {
             0
         };
 
+        Self::check_bet_token(&env, &token)?;
+
         // ── EFFECTS ───────────────────────────────────────────────────────────
         // Set reentrancy lock BEFORE any transfer
         env.storage().instance().set(&CLAIMING, &true);
@@ -1230,10 +1437,11 @@ impl Market {
             .get(&TREASURY)
             .ok_or(ContractError::Unauthorized)?;
 
-        // Transfer fee to treasury if not already routed during place_bet
-        let current_balance = token_client.balance(&env.current_contract_address());
-        if current_balance >= payout + fee && fee > 0 {
-            token_client.transfer(&env.current_contract_address(), &treasury, &fee);
+        let market = env.current_contract_address();
+        let fee_collected = env.storage().instance().has(&FEE_COLLECTED);
+        if !fee_collected && fee > 0 && token_client.balance(&market).saturating_sub(payout) >= fee {
+            env.storage().instance().set(&FEE_COLLECTED, &true);
+            token_client.transfer(&market, &treasury, &fee);
             let _ = TreasuryClient::new(&env, &treasury).try_deposit(&fee);
         }
         // Transfer payout to bettor
@@ -1299,6 +1507,8 @@ impl Market {
             return Err(ContractError::AlreadyClaimed);
         }
 
+        Self::check_bet_token(&env, &token)?;
+
         // ── EFFECTS ───────────────────────────────────────────────────────────
         env.storage().instance().set(&CLAIMING, &true);
 
@@ -1343,8 +1553,9 @@ impl Market {
             return Err(ContractError::MarketNotFound);
         }
 
-        // Must be unresolved (not Resolved, not Cancelled)
-        if state.status == MarketStatus::Resolved || state.status == MarketStatus::Cancelled {
+        // An oracle consensus result in cooldown must not be cancellable through
+        // the expiry path. Only genuinely open or locked markets can expire.
+        if state.status != MarketStatus::Open && state.status != MarketStatus::Locked {
             return Err(ContractError::InvalidMarketStatus);
         }
 
@@ -1359,67 +1570,41 @@ impl Market {
         state.status = MarketStatus::Cancelled;
         Self::save_state(&env, &state);
 
-        let bettor_list: Vec<Address> = env
-            .storage()
-            .persistent()
-            .get(&BETTOR_LIST)
-            .unwrap_or_else(|| Vec::new(&env));
-
-        let token_opt: Option<Address> = env.storage().persistent().get(&TOKEN);
-
-        for bettor in bettor_list.iter() {
-            let bets = Self::load_bets(&env, &bettor);
-            let mut bettor_refund: i128 = 0;
-            let mut updated_bets = Vec::new(&env);
-            for mut bet in bets.iter() {
-                if !bet.claimed {
-                    bettor_refund += bet.amount;
-                    bet.claimed = true;
-                }
-                updated_bets.push_back(bet);
-            }
-            Self::save_bets(&env, &bettor, &updated_bets);
-
-            if bettor_refund > 0 {
-                if let Some(ref token) = token_opt {
-                    let token_client = token::Client::new(&env, token);
-                    token_client.transfer(&env.current_contract_address(), &bettor, &bettor_refund);
-                }
-                boxmeout_shared::emit_market_expired_refund(&env, state.market_id, bettor.clone(), bettor_refund);
-            }
+        let refunds = Self::refund_all_bettors(&env)?;
+        let mut total_refunded = 0i128;
+        for (bettor, amount) in refunds.iter() {
+            total_refunded = total_refunded
+                .checked_add(amount)
+                .ok_or(ContractError::ArithmeticOverflow)?;
+            boxmeout_shared::emit_market_expired_refund(&env, state.market_id, bettor, amount);
         }
 
-        // ── CLEANUP ───────────────────────────────────────────────────────────
         env.storage().instance().set(&CLAIMING, &false);
         Self::extend_market_ttl(&env);
-
+        boxmeout_shared::emit_market_expired_refunded(&env, state.market_id, total_refunded);
         Ok(())
     }
 
     // =========================================================================
     // CANCEL MARKET
     // =========================================================================
-    /// Cancels the market, making all bets eligible for refund.
-    ///
-    /// # Errors
-    /// - `Unauthorized`: Caller is not a whitelisted oracle or admin
-    /// - `InvalidMarketStatus`: Market is not Open or Locked
+    /// Cancels an open or locked market and refunds its bettors in the same transaction.
     pub fn cancel_market(
         env: Env,
         caller: Address,
-        reason: soroban_sdk::String,
+        reason: String,
     ) -> Result<(), ContractError> {
         caller.require_auth();
         Self::require_not_paused(&env)?;
+        Self::require_not_claiming(&env)?;
 
-        // Caller must be a whitelisted oracle OR the factory admin
         let factory: Address = env
             .storage()
             .persistent()
             .get(&FACTORY)
             .ok_or(ContractError::NotFactory)?;
-        if caller != factory && !Self::is_oracle_whitelisted(&env, &caller)? {
-            return Err(ContractError::NotOracle);
+        if caller != factory && caller != FactoryClient::new(&env, &factory).get_admin() {
+            return Err(ContractError::Unauthorized);
         }
 
         let mut state = Self::load_state(&env)?;
@@ -1428,10 +1613,76 @@ impl Market {
         }
 
         state.status = MarketStatus::Cancelled;
+        env.storage().instance().set(&CLAIMING, &true);
         Self::save_state(&env, &state);
+        Self::refund_all_bettors(&env)?;
+        env.storage().instance().set(&CLAIMING, &false);
         Self::extend_market_ttl(&env);
 
-        boxmeout_shared::emit_market_cancelled(&env, state.market_id, caller, reason);
+        // A factory that called this function can update its own index after we return.
+        // Older factories can prune cancelled markets through their public cleanup method.
+        if caller != factory {
+            let _ = FactoryClient::new(&env, &factory)
+                .try_market_cancelled(&env.current_contract_address(), &state.market_id);
+        }
+
+        boxmeout_shared::emit_market_cancelled(
+            &env,
+            state.market_id,
+            caller,
+            reason,
+            env.ledger().timestamp(),
+        );
+        Ok(())
+    }
+
+    // =========================================================================
+    // FINALIZE RESOLUTION
+    // =========================================================================
+    /// Finalizes oracle consensus after both configured cooldown thresholds pass.
+    pub fn finalize_resolution(env: Env, market_id: u64) -> Result<(), ContractError> {
+        Self::require_not_paused(&env)?;
+        let mut state = Self::load_state(&env)?;
+        if market_id != state.market_id {
+            return Err(ContractError::MarketNotFound);
+        }
+        if state.status != MarketStatus::ResolutionPending {
+            return Err(ContractError::ResolutionNotPending);
+        }
+
+        let cooldown_end_ledger: u32 = env
+            .storage()
+            .persistent()
+            .get(&COOLDOWN_END_LEDGER)
+            .unwrap_or(0);
+        let cooldown_end_timestamp: u64 = env
+            .storage()
+            .persistent()
+            .get(&COOLDOWN_END_TIMESTAMP)
+            .unwrap_or(0);
+        let now = env.ledger().timestamp();
+        if env.ledger().sequence() < cooldown_end_ledger || now < cooldown_end_timestamp {
+            return Err(ContractError::DisputeCooldownActive);
+        }
+
+        let outcome = match state.outcome.clone() {
+            OptionalOutcome::Some(outcome) => outcome,
+            OptionalOutcome::None => return Err(ContractError::InvalidOutcome),
+        };
+        let outcome_byte = match outcome {
+            Outcome::FighterA => 0,
+            Outcome::FighterB => 1,
+            Outcome::Draw => 2,
+            Outcome::NoContest => 3,
+        };
+        state.status = MarketStatus::Resolved;
+        state.resolved_at = now;
+        Self::save_state(&env, &state);
+        Self::extend_market_ttl(&env);
+        Self::extend_resolution_ttl(&env);
+        env.storage().persistent().remove(&COOLDOWN_END_LEDGER);
+        env.storage().persistent().remove(&COOLDOWN_END_TIMESTAMP);
+        boxmeout_shared::emit_resolution_finalized(&env, state.market_id, outcome_byte);
         Ok(())
     }
 
@@ -1508,6 +1759,21 @@ impl Market {
         }
 
         if final_outcome == Outcome::Draw && !Self::get_allow_draw(&env) {
+            // Admin is forcing a Draw outcome but draw is disabled.
+            // If draw-pool bets exist we must cancel so funds aren't frozen.
+            if state.pool_draw > 0 {
+                state.status = MarketStatus::Cancelled;
+                Self::save_state(&env, &state);
+                Self::extend_market_ttl(&env);
+                boxmeout_shared::emit_market_cancelled(
+                    &env,
+                    state.market_id,
+                    admin,
+                    soroban_sdk::String::from_str(&env, "draw_disabled_outcome_refund"),
+                    env.ledger().timestamp(),
+                );
+                return Ok(());
+            }
             return Err(ContractError::DrawNotAllowed);
         }
 
@@ -1536,12 +1802,27 @@ impl Market {
     }
 
     /// Configures whether Draw outcome is permitted for this market.
+    ///
+    /// # Errors
+    /// - `Unauthorized`: Caller is not the factory admin.
+    /// - `BetsAlreadyPlaced`: `allow_draw` is being set to `false` but bets on
+    ///   Draw have already been placed (`pool_draw > 0`).  Allowing the toggle
+    ///   would silently lock those funds, so it is rejected.
     pub fn set_allow_draw(env: Env, admin: Address, allow_draw: bool) -> Result<(), ContractError> {
         admin.require_auth();
         let factory: Address = env.storage().persistent().get(&FACTORY).unwrap();
         if admin != factory {
             return Err(ContractError::Unauthorized);
         }
+
+        // Guard: disallow disabling draw once bets on Draw have been placed.
+        if !allow_draw {
+            let state = Self::load_state(&env)?;
+            if state.pool_draw > 0 {
+                return Err(ContractError::BetsAlreadyPlaced);
+            }
+        }
+
         env.storage().persistent().set(&ALLOW_DRAW, &allow_draw);
         Ok(())
     }
@@ -1553,6 +1834,31 @@ impl Market {
     /// Returns the current state of the market.
     pub fn get_state(env: Env) -> Result<MarketState, ContractError> {
         Self::load_state(&env)
+    }
+
+    /// Returns market parameters without updating storage or invoking other contracts.
+    pub fn get_market_state(env: Env) -> Result<MarketStateView, ContractError> {
+        let state = Self::load_state(&env)?;
+        let outcome = if state.status == MarketStatus::Resolved {
+            state.outcome
+        } else {
+            OptionalOutcome::None
+        };
+        Ok(MarketStateView {
+            match_id: state.fight.match_id,
+            fighter_a: state.fight.fighter_a,
+            fighter_b: state.fight.fighter_b,
+            status: state.status,
+            scheduled_at: state.fight.scheduled_at,
+            pool_a: state.pool_a,
+            pool_b: state.pool_b,
+            pool_draw: state.pool_draw,
+            outcome,
+            total_pool: state.total_pool,
+            fee_bps: state.config.fee_bps,
+            venue: state.fight.venue,
+            title_fight: state.fight.title_fight,
+        })
     }
 
     /// Returns all bets placed by a specific bettor.

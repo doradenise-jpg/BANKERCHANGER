@@ -1,4 +1,4 @@
-import request from 'supertest';
+import request from '../helpers/openapi-test-request';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 import socialGroup16Router from '../../src/routes/socialGroup16.routes';

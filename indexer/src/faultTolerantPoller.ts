@@ -70,7 +70,7 @@ export async function detectReorg(
       missingSequences,
     };
   } catch (error) {
-    logger.error({ err: error, currentLedger }, "Failed to detect reorg");
+    logger.error({ err: error, currentLedger, ledger: currentLedger }, "Failed to detect reorg");
     return {
       detected: false,
       forkLedger: currentLedger,
@@ -86,7 +86,7 @@ export async function recoverMissingSequences(
   missingSequences: number[],
 ): Promise<void> {
   for (const sequence of missingSequences) {
-    logger.info({ sequence }, "Recovering missing ledger sequence");
+    logger.info({ sequence, ledger: sequence }, "Recovering missing ledger sequence");
 
     try {
       const ledger = await server.getLedger(sequence);
@@ -99,9 +99,9 @@ export async function recoverMissingSequences(
       await saveCursor(sequence);
       await updateLastLedger(sequence);
 
-      logger.info({ sequence, eventCount: events.length }, "Recovered missing sequence");
+      logger.info({ sequence, ledger: sequence, eventCount: events.length }, "Recovered missing sequence");
     } catch (error) {
-      logger.error({ err: error, sequence }, "Failed to recover missing sequence");
+      logger.error({ err: error, sequence, ledger: sequence }, "Failed to recover missing sequence");
       throw error;
     }
   }
@@ -129,7 +129,7 @@ async function fetchEventsForLedger(
       }
     }
   } catch (error) {
-    logger.error({ err: error, ledgerSequence }, "Failed to fetch events for ledger");
+    logger.error({ err: error, ledgerSequence, ledger: ledgerSequence }, "Failed to fetch events for ledger");
   }
 
   return events;
@@ -160,7 +160,10 @@ function parseContractEvent(event: any, ledgerSequence: number): ContractEvent |
       xdr,
     };
   } catch (error) {
-    logger.warn({ err: error }, "Failed to parse contract event");
+    logger.warn(
+      { err: error, ledger: ledgerSequence, contract: event?.contractId, event_type: event?.type },
+      "Failed to parse contract event",
+    );
     return null;
   }
 }
@@ -185,7 +188,10 @@ async function processEvent(event: ContractEvent): Promise<void> {
       await handleMarketResolved(event);
       break;
     default:
-      logger.debug({ eventType: event.eventType }, "Unknown event type");
+      logger.debug(
+        { eventType: event.eventType, event_type: event.eventType, contract: event.contractId, ledger: event.ledgerSequence },
+        "Unknown event type",
+      );
   }
 }
 
@@ -200,7 +206,10 @@ async function handleInvoiceCreated(event: ContractEvent): Promise<void> {
 
     await publishEvent("invoice_created", event);
   } catch (error) {
-    logger.error({ err: error, event }, "Failed to handle invoice_created");
+    logger.error(
+      { err: error, event, event_type: "invoice_created", contract: event.contractId, ledger: event.ledgerSequence },
+      "Failed to handle invoice_created",
+    );
     throw error;
   }
 }
@@ -216,7 +225,10 @@ async function handleInvoicePaid(event: ContractEvent): Promise<void> {
 
     await publishEvent("invoice_paid", event);
   } catch (error) {
-    logger.error({ err: error, event }, "Failed to handle invoice_paid");
+    logger.error(
+      { err: error, event, event_type: "invoice_paid", contract: event.contractId, ledger: event.ledgerSequence },
+      "Failed to handle invoice_paid",
+    );
     throw error;
   }
 }
@@ -249,7 +261,10 @@ async function publishEvent(type: string, event: ContractEvent): Promise<void> {
     const { redis } = await import("./db");
     await redis.publish("indexer_events", message);
   } catch (error) {
-    logger.error({ err: error, type }, "Failed to publish event");
+    logger.error(
+      { err: error, type, event_type: type, contract: event.contractId, ledger: event.ledgerSequence },
+      "Failed to publish event",
+    );
   }
 }
 

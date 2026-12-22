@@ -1,0 +1,98 @@
+name: Deploy Contracts to Stellar Testnet
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-contracts-testnet
+  cancel-in-progress: false
+
+jobs:
+  deploy-testnet:
+    name: Build and Deploy Contracts (Testnet)
+    runs-on: ubuntu-latest
+    env:
+      ADMIN_SECRET_KEY: ${{ secrets.ADMIN_SECRET_KEY }}
+      ORACLE_ADDRESSES: ${{ secrets.ORACLE_ADDRESSES }}
+      STELLAR_RPC_URL: ${{ secrets.STELLAR_RPC_URL }}
+      HORIZON_URL: ${{ secrets.HORIZON_URL }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install Stellar CLI
+        run: |
+          set -euo pipefail
+          cargo install --locked stellar-cli --features opt
+
+      - name: Build contract WASM
+        run: |
+          set -euo pipefail
+          cargo build --release --target wasm32-unknown-unknown --manifest-path contracts/Cargo.toml
+
+      - name: Deploy contracts to testnet
+        id: deploy
+        run: |
+          set -euo pipefail
+          if [ -z "${ADMIN_SECRET_KEY:-}" ]; then
+            echo "::error::ADMIN_SECRET_KEY secret is not configured"
+            exit 1
+          fi
+          chmod +x contracts/scripts/deploy.sh
+          contracts/scripts/deploy.sh testnet
+
+      - name: Publish deployment summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Contract Deployment Summary (Stellar Testnet)"
+            echo ""
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Triggered by: \`${GITHUB_ACTOR}\`"
+            echo "- Status: ${{ job.status }}"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -f contracts/deployments.json ]; then
+            {
+              echo "### Deployed Addresses"
+              echo ""
+              echo '```json'
+              cat contracts/deployments.json
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "_No contracts/deployments.json found; see deploy step logs for details._" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload deployment artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testnet-deployments
+          path: contracts/deployments.json
+          if-no-files-found: ignore
+          retention-days: 30

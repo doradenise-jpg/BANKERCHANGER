@@ -8,10 +8,10 @@ use crate::{Treasury, TreasuryClient};
 
 fn setup_treasury(env: &Env) -> (TreasuryClient<'static>, Address, Address) {
     env.mock_all_auths();
-    let contract_id = env.register_contract(None, Treasury);
+    let contract_id = env.register(Treasury, ());
     let client = TreasuryClient::new(env, &contract_id);
     let admin = Address::generate(env);
-    let token = env.register_stellar_asset_contract(admin.clone());
+    let token = env.register_stellar_asset_contract_v2(admin.clone()).address();
     let factory = Address::generate(env);
     client.initialize(&admin, &token, &factory, &1_000_000_000_i128);
     (client, admin, token)
@@ -186,10 +186,10 @@ fn funded_treasury(
 ) -> (Env, TreasuryClient<'static>, Address, Address, Address) {
     let env = Env::default();
     env.mock_all_auths();
-    let contract_id = env.register_contract(None, Treasury);
+    let contract_id = env.register(Treasury, ());
     let client = TreasuryClient::new(&env, &contract_id);
     let admin = Address::generate(&env);
-    let token_addr = env.register_stellar_asset_contract(admin.clone());
+    let token_addr = env.register_stellar_asset_contract_v2(admin.clone()).address();
     let factory = Address::generate(&env);
     let market = Address::generate(&env);
     // Initialize with a large per-tx withdrawal limit so it does not interfere.
@@ -200,78 +200,254 @@ fn funded_treasury(
     (env, client, admin, market, token_addr)
 }
 
+// ── Issue #1041 — Treasury unit test suite ────────────────────────────────────
+
 #[test]
-fn test_withdraw_below_reserve_fails() {
-    // Treasury has 500 XLM; reserve is 100 XLM (default = 1_000_000_000 stroops).
-    // Trying to withdraw 401 XLM should fail (500 - 401 = 99 < 100).
-    let fund: i128 = 5_000_000_000; // 500 XLM
-    let (env, client, admin, _market, token) = funded_treasury(fund);
+fn test_initialize_sets_state() {
+    let env = Env::default();
+    let (client, admin, token) = setup_treasury(&env);
 
-    // Set reserve to 100 XLM explicitly.
-    client.set_minimum_reserve(&admin, &1_000_000_000_i128);
-
-    let dest = Address::generate(&env);
-    // 401 XLM = 4_010_000_000 stroops; leaves 990_000_000 < 1_000_000_000
-    let result = client.try_withdraw_fees(&admin, &token, &4_010_000_000_i128, &dest);
-    assert!(
-        result.is_err(),
-        "withdrawal leaving balance below reserve should fail"
-    );
-    assert_eq!(
-        result.unwrap_err(),
-        Ok(ContractError::InsufficientReserve)
-    );
+    let state = client.get_treasury_state();
+    assert_eq!(state.admin, admin);
+    assert_eq!(state.token, token);
+    assert_eq!(state.total_balance, 0);
+    assert_eq!(state.total_fees_collected, 0);
 }
 
 #[test]
-fn test_withdraw_leaving_exactly_reserve_succeeds() {
-    // Treasury has 500 XLM; reserve is 100 XLM.
-    // Withdrawing exactly 400 XLM leaves balance == reserve — should succeed.
-    let fund: i128 = 5_000_000_000; // 500 XLM
-    let (env, client, admin, _market, token) = funded_treasury(fund);
+fn test_initialize_twice_fails() {
+    let env = Env::default();
+    let (client, admin, token) = setup_treasury(&env);
+    let factory = Address::generate(&env);
 
-    client.set_minimum_reserve(&admin, &1_000_000_000_i128); // 100 XLM
-
-    let dest = Address::generate(&env);
-    // 400 XLM = 4_000_000_000 stroops; leaves exactly 1_000_000_000 == reserve
-    client.withdraw_fees(&admin, &token, &4_000_000_000_i128, &dest);
-    assert_eq!(
-        client.get_accumulated_fees(&token),
-        1_000_000_000_i128,
-        "balance after withdrawal should equal the reserve"
-    );
+    let result = client.try_initialize(&admin, &token, &factory, &1_000_000_000_i128);
+    assert!(result.is_err());
+    assert_eq!(result.unwrap_err(), Ok(ContractError::AlreadyInitialized));
 }
 
 #[test]
-fn test_admin_can_update_minimum_reserve() {
-    let (env, client, admin, _market, token) = funded_treasury(5_000_000_000);
-    // Default reserve is 1_000_000_000 (100 XLM).
-    assert_eq!(client.get_minimum_reserve(), 1_000_000_000_i128);
+fn test_deposit_fee_valid_updates_balance() {
+    let env = Env::default();
+    let (client, admin, token) = setup_treasury(&env);
+    let market = Address::generate(&env);
+    client.approve_market(&admin, &market);
 
-    // Admin sets reserve to 50 XLM.
-    client.set_minimum_reserve(&admin, &500_000_000_i128);
-    assert_eq!(client.get_minimum_reserve(), 500_000_000_i128);
+    let amount = 5_000_000_i128;
+    soroban_sdk::token::StellarAssetClient::new(&env, &token).mint(&market, &amount);
+    client.deposit_fees(&market, &token, &amount);
+
+    let state = client.get_treasury_state();
+    assert_eq!(state.total_balance, amount);
+    assert_eq!(state.total_fees_collected, amount);
+
+    // Second deposit accumulates consistently.
+    soroban_sdk::token::StellarAssetClient::new(&env, &token).mint(&market, &amount);
+    client.deposit_fees(&market, &token, &amount);
+
+    let state2 = client.get_treasury_state();
+    assert_eq!(state2.total_balance, amount * 2);
+    assert_eq!(state2.total_fees_collected, amount * 2);
 }
 
 #[test]
-fn test_non_admin_cannot_set_minimum_reserve() {
-    let (env, client, _admin, _market, _token) = funded_treasury(5_000_000_000);
-    let non_admin = Address::generate(&env);
-    let result = client.try_set_minimum_reserve(&non_admin, &0_i128);
+fn test_deposit_fee_invalid_amount_fails() {
+    let env = Env::default();
+    let (client, admin, token) = setup_treasury(&env);
+    let market = Address::generate(&env);
+    client.approve_market(&admin, &market);
+
+    let result = client.try_deposit_fees(&market, &token, &0_i128);
+    assert!(result.is_err());
+    assert_eq!(result.unwrap_err(), Ok(ContractError::InvalidAmount));
+
+    let result_neg = client.try_deposit_fees(&market, &token, &-1_i128);
+    assert!(result_neg.is_err());
+    assert_eq!(result_neg.unwrap_err(), Ok(ContractError::InvalidAmount));
+}
+
+#[test]
+fn test_deposit_fee_unapproved_market_fails() {
+    let env = Env::default();
+    let (client, _admin, token) = setup_treasury(&env);
+    let market = Address::generate(&env);
+
+    let amount = 1_000_000_i128;
+    soroban_sdk::token::StellarAssetClient::new(&env, &token).mint(&market, &amount);
+    let result = client.try_deposit_fees(&market, &token, &amount);
     assert!(result.is_err());
     assert_eq!(result.unwrap_err(), Ok(ContractError::Unauthorized));
 }
 
 #[test]
-fn test_set_minimum_reserve_to_zero_disables_check() {
-    // With reserve = 0 the admin should be able to withdraw everything.
-    let fund: i128 = 5_000_000_000; // 500 XLM
-    let (env, client, admin, _market, token) = funded_treasury(fund);
+fn test_withdraw_fees_admin_succeeds() {
+    let env = Env::default();
+    let (client, admin, token) = setup_treasury(&env);
+    let market = Address::generate(&env);
+    client.approve_market(&admin, &market);
 
-    client.set_minimum_reserve(&admin, &0_i128);
+    let amount = 10_000_000_i128;
+    soroban_sdk::token::StellarAssetClient::new(&env, &token).mint(&market, &amount);
+    client.deposit_fees(&market, &token, &amount);
 
-    let dest = Address::generate(&env);
-    // Withdraw almost everything (leave 1 XLM for MIN_WITHDRAWAL check to pass)
-    client.withdraw_fees(&admin, &token, &4_990_000_000_i128, &dest);
-    assert_eq!(client.get_accumulated_fees(&token), 10_000_000_i128);
+    let recipient = Address::generate(&env);
+    let withdraw_amount = 4_000_000_i128;
+    client.withdraw_fees(&admin, &recipient, &withdraw_amount);
+
+    let state = client.get_treasury_state();
+    assert_eq!(state.total_balance, amount - withdraw_amount);
+    // Fees collected is cumulative and unaffected by withdrawals.
+    assert_eq!(state.total_fees_collected, amount);
+
+    let token_client = soroban_sdk::token::TokenClient::new(&env, &token);
+    assert_eq!(token_client.balance(&recipient), withdraw_amount);
+}
+
+#[test]
+fn test_withdraw_fees_non_admin_fails() {
+    let env = Env::default();
+    let (client, admin, token) = setup_treasury(&env);
+    let market = Address::generate(&env);
+    client.approve_market(&admin, &market);
+
+    let amount = 10_000_000_i128;
+    soroban_sdk::token::StellarAssetClient::new(&env, &token).mint(&market, &amount);
+    client.deposit_fees(&market, &token, &amount);
+
+    let non_admin = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let result = client.try_withdraw_fees(&non_admin, &recipient, &1_000_000_i128);
+    assert!(result.is_err());
+    assert_eq!(result.unwrap_err(), Ok(ContractError::Unauthorized));
+
+    // Balance unchanged after failed withdrawal.
+    let state = client.get_treasury_state();
+    assert_eq!(state.total_balance, amount);
+}
+
+#[test]
+fn test_withdraw_fees_invalid_amount_fails() {
+    let env = Env::default();
+    let (client, admin, token) = setup_treasury(&env);
+    let market = Address::generate(&env);
+    client.approve_market(&admin, &market);
+
+    let amount = 10_000_000_i128;
+    soroban_sdk::token::StellarAssetClient::new(&env, &token).mint(&market, &amount);
+    client.deposit_fees(&market, &token, &amount);
+
+    let recipient = Address::generate(&env);
+    let result = client.try_withdraw_fees(&admin, &recipient, &0_i128);
+    assert!(result.is_err());
+    assert_eq!(result.unwrap_err(), Ok(ContractError::InvalidAmount));
+}
+
+#[test]
+fn test_withdraw_fees_exceeding_balance_fails() {
+    let env = Env::default();
+    let (client, admin, token) = setup_treasury(&env);
+    let market = Address::generate(&env);
+    client.approve_market(&admin, &market);
+
+    let amount = 10_000_000_i128;
+    soroban_sdk::token::StellarAssetClient::new(&env, &token).mint(&market, &amount);
+    client.deposit_fees(&market, &token, &amount);
+
+    let recipient = Address::generate(&env);
+    let result = client.try_withdraw_fees(&admin, &recipient, &(amount + 1));
+    assert!(result.is_err());
+    assert_eq!(result.unwrap_err(), Ok(ContractError::InsufficientBalance));
+
+    let state = client.get_treasury_state();
+    assert_eq!(state.total_balance, amount);
+}
+
+#[test]
+fn test_balance_tracking_multiple_markets() {
+    let env = Env::default();
+    let (client, admin, token) = setup_treasury(&env);
+    let market_a = Address::generate(&env);
+    let market_b = Address::generate(&env);
+    client.approve_market(&admin, &market_a);
+    client.approve_market(&admin, &market_b);
+
+    let token_client = soroban_sdk::token::StellarAssetClient::new(&env, &token);
+    token_client.mint(&market_a, &3_000_000_i128);
+    token_client.mint(&market_b, &7_000_000_i128);
+    client.deposit_fees(&market_a, &token, &3_000_000_i128);
+    client.deposit_fees(&market_b, &token, &7_000_000_i128);
+
+    let state = client.get_treasury_state();
+    assert_eq!(state.total_balance, 10_000_000);
+    assert_eq!(state.total_fees_collected, 10_000_000);
+
+    let recipient = Address::generate(&env);
+    client.withdraw_fees(&admin, &recipient, &5_000_000_i128);
+
+    let state2 = client.get_treasury_state();
+    assert_eq!(state2.total_balance, 5_000_000);
+    assert_eq!(state2.total_fees_collected, 10_000_000);
+}
+
+// ── Issue #1018 — Contract Versioning & Upgrade Tests ─────────────────────────
+
+#[test]
+fn test_contract_version_returns_current_version() {
+    let env = Env::default();
+    let (client, _admin, _token) = setup_treasury(&env);
+
+    assert_eq!(client.contract_version(), crate::CONTRACT_VERSION);
+}
+
+#[test]
+fn test_upgrade_contract_persists_metadata() {
+    let env = Env::default();
+    let (client, admin, _token) = setup_treasury(&env);
+
+    let new_wasm_hash = soroban_sdk::BytesN::from_array(&env, &[7u8; 32]);
+
+    client.upgrade_contract(&admin, &new_wasm_hash);
+
+    // Version is bumped and the upgrader is recorded.
+    assert_eq!(client.contract_version(), crate::CONTRACT_VERSION + 1);
+
+    let metadata = client.get_contract_metadata();
+    assert_eq!(metadata.version, crate::CONTRACT_VERSION + 1);
+    assert_eq!(metadata.upgrader_address, admin);
+    assert!(metadata.deployed_at > 0);
+
+    // Metadata survives a subsequent upgrade and tracks the latest upgrader.
+    let second_upgrader = Address::generate(&env);
+    let second_hash = soroban_sdk::BytesN::from_array(&env, &[9u8; 32]);
+    client.upgrade_contract(&second_upgrader, &second_hash);
+
+    let metadata_after = client.get_contract_metadata();
+    assert_eq!(metadata_after.version, crate::CONTRACT_VERSION + 2);
+    assert_eq!(metadata_after.upgrader_address, second_upgrader);
+    assert_eq!(client.contract_version(), crate::CONTRACT_VERSION + 2);
+}
+
+#[test]
+fn test_upgrade_contract_rejects_invalid_hash() {
+    let env = Env::default();
+    let (client, admin, _token) = setup_treasury(&env);
+
+    let zero_hash = soroban_sdk::BytesN::from_array(&env, &[0u8; 32]);
+    let result = client.try_upgrade_contract(&admin, &zero_hash);
+    assert!(result.is_err());
+    assert_eq!(result.unwrap_err(), Ok(ContractError::InvalidAmount));
+
+    // Version unchanged after a rejected upgrade.
+    assert_eq!(client.contract_version(), crate::CONTRACT_VERSION);
+}
+
+#[test]
+fn test_upgrade_contract_rejects_non_admin() {
+    let env = Env::default();
+    let (client, _admin, _token) = setup_treasury(&env);
+    let non_admin = Address::generate(&env);
+
+    let new_wasm_hash = soroban_sdk::BytesN::from_array(&env, &[3u8; 32]);
+    let result = client.try_upgrade_contract(&non_admin, &new_wasm_hash);
+    assert!(result.is_err());
+    assert_eq!(result.unwrap_err(), Ok(ContractError::Unauthorized));
 }

@@ -12,7 +12,7 @@ const router = Router();
 
 /**
  * @swagger
- * /claims:
+ * /api/claims:
  *   post:
  *     summary: Claim winnings for a resolved market
  *     tags: [Bets]
@@ -22,11 +22,13 @@ const router = Router();
  *         application/json:
  *           schema:
  *             type: object
- *             required: [marketId, bettorAddress]
+ *             required: [market_id, bettor_address, token_address]
  *             properties:
- *               marketId:
+ *               market_id:
  *                 type: string
- *               bettorAddress:
+ *               bettor_address:
+ *                 type: string
+ *               token_address:
  *                 type: string
  *     responses:
  *       200:
@@ -38,7 +40,7 @@ router.post('/', claimWinnings);
 
 /**
  * @swagger
- * /claims/refund:
+ * /api/claims/refund:
  *   post:
  *     summary: Claim a refund for a cancelled market
  *     tags: [Bets]
@@ -48,11 +50,13 @@ router.post('/', claimWinnings);
  *         application/json:
  *           schema:
  *             type: object
- *             required: [marketId, bettorAddress]
+ *             required: [market_id, bettor_address, token_address]
  *             properties:
- *               marketId:
+ *               market_id:
  *                 type: string
- *               bettorAddress:
+ *               bettor_address:
+ *                 type: string
+ *               token_address:
  *                 type: string
  *     responses:
  *       200:
@@ -64,7 +68,7 @@ router.post('/refund', claimRefund);
 
 /**
  * @swagger
- * /bets/{bettor_address}/stats:
+ * /api/bets/{bettor_address}/stats:
  *   get:
  *     summary: Get betting statistics for an address
  *     tags: [Bets]
@@ -82,9 +86,10 @@ router.get('/:bettor_address/stats', getBettorStats);
 
 /**
  * @swagger
- * /bets/{bettor_address}:
+ * /api/bets/{bettor_address}:
  *   get:
- *     summary: Get paginated bets for an address
+ *     summary: Get bets for a Stellar address
+ *     description: Returns all bets as a Bet array when no pagination parameters are provided; cursor/page pagination remains available when requested.
  *     tags: [Bets]
  *     parameters:
  *       - in: path
@@ -92,25 +97,27 @@ router.get('/:bettor_address/stats', getBettorStats);
  *         required: true
  *         schema:
  *           type: string
+ *           pattern: '^G[A-Z2-7]{55}$'
  *       - in: query
  *         name: cursor
  *         description: Opaque cursor returned as nextCursor by the previous response.
- *         schema:
- *           type: string
+ *         schema: { type: string }
  *       - in: query
  *         name: page
  *         deprecated: true
- *         schema:
- *           type: integer
+ *         schema: { type: integer }
+ *       - in: query
+ *         name: offset
+ *         deprecated: true
+ *         schema: { type: integer }
  *       - in: query
  *         name: limit
- *         schema:
- *           type: integer
- *           default: 50
- *           maximum: 200
+ *         schema: { type: integer, default: 50, maximum: 100 }
  *     responses:
  *       200:
- *         description: Keyset-paginated bets with a nextCursor, or deprecated page/offset pagination.
+ *         description: Bet array without pagination parameters, or a paginated result when pagination is requested.
+ *       400:
+ *         description: Invalid Stellar address
  */
 router.get('/:bettor_address', getBetsByAddress);
 

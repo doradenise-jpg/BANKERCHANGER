@@ -1,4 +1,4 @@
-import request from 'supertest';
+import request from '../helpers/openapi-test-request';
 import express from 'express';
 import betGroup4Router from '../../src/routes/betGroup4.routes';
 import { errorMiddleware } from '../../src/middleware/error.middleware';
@@ -23,6 +23,8 @@ jest.mock('../../src/config/db', () => ({
 
 // Mock Redis
 jest.mock('../../src/services/cache.service', () => ({
+  invalidateTag: jest.fn().mockResolvedValue(undefined),
+  CACHE_TAGS: { marketLists: 'markets:list' },
   redis: {
     ttl: jest.fn().mockResolvedValue(60),
     ping: jest.fn().mockResolvedValue('PONG'),
@@ -41,11 +43,13 @@ const { pool } = require('../../src/config/db');
 const { acquireLock } = require('../../src/utils/distributedLock');
 
 describe('API Module Group 4: Betting Operations & Slippage Guard Endpoints', () => {
-  const validStellarAddress = 'GBZXN7PIRZGNMHGA72YD2MKXT3MYMVGBLMHMT6A2R63FWIFKIIOHPSTA';
+  const validStellarAddress = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
 
   beforeEach(() => {
     jest.clearAllMocks();
-    (pool.connect as jest.Mock).mockResolvedValue(mockClient);
+    (pool.connect as jest.Mock).mockReset().mockResolvedValue(mockClient);
+    mockClient.query.mockReset();
+    (acquireLock as jest.Mock).mockReset().mockResolvedValue(null);
   });
 
   describe('POST /api/v2/bets/place', () => {
@@ -54,7 +58,7 @@ describe('API Module Group 4: Betting Operations & Slippage Guard Endpoints', ()
       bettor_address: validStellarAddress,
       side: 'fighter_a',
       amount: '10000000',
-      max_slippage_bps: 500,
+      max_slippage_bps: 5000,
     };
 
     it('places bet successfully on open market', async () => {
@@ -63,7 +67,14 @@ describe('API Module Group 4: Betting Operations & Slippage Guard Endpoints', ()
       mockClient.query
         .mockResolvedValueOnce({}) // BEGIN
         .mockResolvedValueOnce({
-          rows: [{ market_id: 'mkt_1', status: 'open', total_pool: '10000000', pool_a: '5000000' }],
+          rows: [{
+            market_id: 'mkt_1',
+            status: 'open',
+            scheduled_at: new Date(Date.now() + 86_400_000),
+            lock_before_secs: 3600,
+            total_pool: '10000000',
+            pool_a: '5000000',
+          }],
         })
         .mockResolvedValueOnce({
           rows: [{ id: 1, market_id: 'mkt_1', amount: '10000000', side: 'fighter_a' }],
@@ -91,7 +102,7 @@ describe('API Module Group 4: Betting Operations & Slippage Guard Endpoints', ()
       (pool.connect as jest.Mock).mockImplementation(async () => {
         let releaseTransactionLock: (() => void) | undefined;
         const query = jest.fn(async (sql: string, values: unknown[] = []) => {
-          if (sql === 'BEGIN') return {};
+          if (sql === 'BEGIN ISOLATION LEVEL SERIALIZABLE') return {};
 
           if (sql.includes('SELECT * FROM markets')) {
             expect(sql).toMatch(/FOR UPDATE/i);
@@ -106,6 +117,8 @@ describe('API Module Group 4: Betting Operations & Slippage Guard Endpoints', ()
               rows: [{
                 market_id: 'mkt_1',
                 status: 'open',
+                scheduled_at: new Date(Date.now() + 86_400_000),
+                lock_before_secs: 3600,
                 total_pool: totalPool.toString(),
                 pool_a: poolA.toString(),
               }],
@@ -162,13 +175,75 @@ describe('API Module Group 4: Betting Operations & Slippage Guard Endpoints', ()
       expect(acquireLock).toHaveBeenCalledTimes(50);
     });
 
+    it('rolls back and retries serialization failures using a fresh transaction', async () => {
+      mockClient.query
+        .mockResolvedValueOnce({})
+        .mockRejectedValueOnce(Object.assign(new Error('serialization failure'), { code: '40001' }))
+        .mockResolvedValueOnce({})
+        .mockResolvedValueOnce({})
+        .mockResolvedValueOnce({
+          rows: [{
+            status: 'open',
+            scheduled_at: new Date(Date.now() + 86_400_000),
+            lock_before_secs: 3600,
+            total_pool: '0',
+            pool_a: '0',
+          }],
+        })
+        .mockResolvedValueOnce({ rows: [{ id: 42 }] })
+        .mockResolvedValueOnce({})
+        .mockResolvedValueOnce({});
+      const res = await request(app).post('/api/v2/bets/place').send(validBetPayload);
+      expect(res.status).toBe(201);
+      expect(res.body.data.id).toBe(42);
+      expect(pool.connect).toHaveBeenCalledTimes(2);
+      expect(mockClient.query.mock.calls.map(call => call[0])).toEqual([
+        'BEGIN ISOLATION LEVEL SERIALIZABLE',
+        expect.stringContaining('FOR UPDATE'),
+        'ROLLBACK',
+        'BEGIN ISOLATION LEVEL SERIALIZABLE',
+        expect.stringContaining('FOR UPDATE'),
+        expect.stringContaining('INSERT INTO bets'),
+        expect.stringContaining('UPDATE markets'),
+        'COMMIT',
+      ]);
+      expect(mockClient.release).toHaveBeenCalledTimes(2);
+    });
+
+    it('rejects betting after the lock threshold using the database lock duration', async () => {
+      mockClient.query
+        .mockResolvedValueOnce({}) // BEGIN
+        .mockResolvedValueOnce({
+          rows: [{
+            market_id: 'mkt_1',
+            status: 'open',
+            scheduled_at: new Date(Date.now() + 30 * 60_000),
+            lock_before_secs: 3600,
+            total_pool: '0',
+            pool_a: '0',
+          }],
+        })
+        .mockResolvedValueOnce({}); // ROLLBACK
+
+      const res = await request(app)
+        .post('/api/v2/bets/place')
+        .send(validBetPayload);
+
+      expect(res.status).toBe(400);
+      expect(res.body.error.message).toBe('Betting is closed for this market');
+      expect(mockClient.query).not.toHaveBeenCalledWith(
+        expect.stringContaining('INSERT INTO bets'),
+        expect.anything(),
+      );
+    });
+
     it('rejects invalid Stellar address with 422', async () => {
       const res = await request(app)
         .post('/api/v2/bets/place')
         .send({ ...validBetPayload, bettor_address: 'invalid_address' });
 
       expect(res.status).toBe(422);
-      expect(res.body.errors).toBeDefined();
+      expect(res.body.error).toMatchObject({ code: 'VALIDATION_ERROR', details: expect.any(Array) });
     });
 
     it('rejects bet when market is not found with 404', async () => {

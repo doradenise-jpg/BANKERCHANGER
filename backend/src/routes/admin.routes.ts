@@ -3,6 +3,8 @@ import { AppError } from '../utils/AppError';
 import { flagDispute, investigateDispute, cancelMarket, resolveDispute, listDisputes, processRefunds, bulkPause, bulkCancel } from '../api/controllers/AdminController';
 import {
   logExportAudit,
+  parseUserExportColumns,
+  streamRegisteredUsersExport,
   streamUsersExport,
   streamTradesExport,
   streamTreasuryExport,
@@ -11,9 +13,47 @@ import {
 import { sendExportReadyEmail } from '../services/email.service';
 import { flushOracleWhitelistCache } from '../oracle/OracleService';
 import { requireAdmin } from '../middleware/requireAdminJwt.middleware';
+import { rateLimit } from '../middleware/rate-limit.middleware';
 import { auditLog } from '../services/auditLog.service';
+import { pool } from '../config/db';
 
 const router = Router();
+const userExportRateLimit = rateLimit({
+  windowMs: 60_000,
+  max: 5,
+  keyBy: 'userId',
+  keyPrefix: 'admin-user-export',
+});
+
+/**
+ * POST /api/admin/webhooks/:id/retry
+ * Requeue a permanently failed webhook delivery.
+ */
+router.post('/webhooks/:id/retry', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (
+      !/^[1-9]\d*$/.test(req.params.id) ||
+      req.params.id.length > 19 ||
+      (req.params.id.length === 19 && req.params.id > '9223372036854775807')
+    ) {
+      throw AppError.badRequest('Webhook delivery id must be a positive integer');
+    }
+    const { rows } = await pool.query(
+      `UPDATE webhook_deliveries
+          SET status = 'pending', retry_count = 0, next_attempt_at = NOW(),
+              locked_at = NULL, updated_at = NOW()
+        WHERE id = $1 AND status = 'failed'
+        RETURNING id, webhook_id, event_type, status, attempt_count, next_attempt_at`,
+      [req.params.id],
+    );
+    if (rows.length === 0) {
+      throw AppError.notFound('Failed webhook delivery not found');
+    }
+    res.status(202).json({ success: true, data: rows[0] });
+  } catch (err) {
+    next(err);
+  }
+});
 
 /**
  * @swagger
@@ -48,7 +88,7 @@ router.get('/disputes', requireAdmin, async (req: Request, res: Response, next: 
  * @swagger
  * /admin/dispute/{market_id}:
  *   post:
- *     summary: Flag a market dispute (admin only)
+ *     summary: Dispute a resolved market (admin only)
  *     tags: [Admin]
  *     security:
  *       - bearerAuth: []
@@ -58,11 +98,33 @@ router.get('/disputes', requireAdmin, async (req: Request, res: Response, next: 
  *         required: true
  *         schema:
  *           type: string
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [reason]
+ *             properties:
+ *               reason:
+ *                 type: string
  *     responses:
  *       200:
- *         description: Dispute flagged
+ *         description: Market disputed
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               required: [tx_hash]
+ *               properties:
+ *                 tx_hash:
+ *                   type: string
  *       401:
  *         description: Unauthorized
+ *       403:
+ *         description: Admin role required
+ *       400:
+ *         description: Market is not resolved
  */
 router.post('/dispute/:market_id', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -148,19 +210,31 @@ router.post('/cancel/:market_id/refunds', requireAdmin, async (req: Request, res
  *         application/json:
  *           schema:
  *             type: object
- *             required: [action]
+ *             required: [totp_code, outcome]
  *             properties:
- *               action:
+ *               totp_code:
  *                 type: string
- *                 enum: [DISMISS, RESOLVE_NEW_OUTCOME]
- *               newWinningOutcome:
- *                 type: integer
- *                 enum: [0, 1]
+ *                 pattern: '^[0-9]{6}$'
+ *               outcome:
+ *                 type: string
+ *                 enum: [fighter_a, fighter_b, draw, no_contest]
  *     responses:
  *       200:
  *         description: Dispute resolved
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               required: [tx_hash]
+ *               properties:
+ *                 tx_hash:
+ *                   type: string
  *       401:
- *         description: Unauthorized
+ *         description: Unauthorized or invalid TOTP code
+ *       403:
+ *         description: Admin role required
+ *       400:
+ *         description: Invalid outcome or market state
  */
 router.post('/resolve-dispute/:market_id', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -174,7 +248,7 @@ router.post('/resolve-dispute/:market_id', requireAdmin, async (req: Request, re
  * @swagger
  * /admin/cancel/{market_id}:
  *   post:
- *     summary: Cancel a market (admin only)
+ *     summary: Cancel an open or locked market (admin only)
  *     tags: [Admin]
  *     security:
  *       - bearerAuth: []
@@ -184,11 +258,33 @@ router.post('/resolve-dispute/:market_id', requireAdmin, async (req: Request, re
  *         required: true
  *         schema:
  *           type: string
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [reason]
+ *             properties:
+ *               reason:
+ *                 type: string
  *     responses:
  *       200:
  *         description: Market cancelled
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               required: [tx_hash]
+ *               properties:
+ *                 tx_hash:
+ *                   type: string
  *       401:
  *         description: Unauthorized
+ *       403:
+ *         description: Admin role required
+ *       400:
+ *         description: Market is not open or locked
  */
 router.post('/cancel/:market_id', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -256,6 +352,49 @@ router.post('/markets/bulk-pause', requireAdmin, async (req: Request, res: Respo
  */
 router.post('/markets/bulk-cancel', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try { await bulkCancel(req, res); } catch (err) { next(err); }
+});
+
+/**
+ * @swagger
+ * /admin/users/export:
+ *   get:
+ *     summary: Stream selected user data as CSV (admin only)
+ *     operationId: exportRegisteredUsers
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: columns
+ *         schema:
+ *           type: string
+ *           example: email,wallet,created_at,bet_count
+ *         description: Comma-separated subset of email, wallet, created_at, and bet_count.
+ *     responses:
+ *       200:
+ *         description: CSV file stream
+ *         content:
+ *           text/csv:
+ *             schema:
+ *               type: string
+ *       400:
+ *         description: Invalid columns
+ *       401:
+ *         description: Unauthorized
+ *       413:
+ *         description: Export exceeds the configured row limit
+ *       429:
+ *         description: Rate limit exceeded
+ */
+router.get('/users/export', requireAdmin, userExportRateLimit, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const adminId = (req as unknown as Record<string, unknown>).userId as string;
+    const columns = parseUserExportColumns(req.query.columns);
+    await logExportAudit(adminId, 'users', { columns });
+    await streamRegisteredUsersExport(res, columns);
+  } catch (err) {
+    next(err);
+  }
 });
 
 /**

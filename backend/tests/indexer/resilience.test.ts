@@ -54,6 +54,8 @@ jest.mock('../../src/config/db', () => ({
 
 jest.mock('../../src/services/cache.service', () => ({
   cacheDeletePattern: jest.fn().mockResolvedValue(undefined),
+  invalidateTag: jest.fn().mockResolvedValue(undefined),
+  CACHE_TAGS: { marketLists: 'markets:list' },
 }));
 
 jest.mock('../../src/services/StellarService', () => ({

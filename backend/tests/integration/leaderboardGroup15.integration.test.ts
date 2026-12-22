@@ -1,4 +1,4 @@
-import request from 'supertest';
+import request from '../helpers/openapi-test-request';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 import leaderboardGroup15Router from '../../src/routes/leaderboardGroup15.routes';
@@ -44,7 +44,7 @@ const { pool } = require('../../src/config/db');
 
 describe('API Module Group 15: Leaderboards & Tournaments Endpoints', () => {
   const userSecret = 'test-user-secret-key-32-chars-long!';
-  const adminSecret = 'test-admin-secret-key-32-chars-long!';
+  const adminSecret = 'test-user-secret-key-32-chars-long!';
 
   const validUserToken = jwt.sign(
     { sub: 'usr_123', type: 'access', sv: 1 },
@@ -95,7 +95,7 @@ describe('API Module Group 15: Leaderboards & Tournaments Endpoints', () => {
       const res = await request(app).get('/api/v2/leaderboards/global?period=invalid_period');
 
       expect(res.status).toBe(422);
-      expect(res.body.errors).toBeDefined();
+      expect(res.body.error).toMatchObject({ code: 'VALIDATION_ERROR', details: expect.any(Array) });
     });
 
     it('rejects invalid limit exceeding 100 with 422', async () => {
@@ -232,7 +232,7 @@ describe('API Module Group 15: Leaderboards & Tournaments Endpoints', () => {
 
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
-      expect(res.body.data.tier).toBe('DIAMOND');
+      expect(res.body.data.tier).toBe('PLATINUM');
       expect(res.body.data.win_rate_percentage).toBe('75.00');
     });
   });

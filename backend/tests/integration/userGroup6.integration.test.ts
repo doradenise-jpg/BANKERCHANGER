@@ -1,4 +1,4 @@
-import request from 'supertest';
+import request from '../helpers/openapi-test-request';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 import userGroup6Router from '../../src/routes/userGroup6.routes';
@@ -44,7 +44,7 @@ const { pool } = require('../../src/config/db');
 
 describe('API Module Group 6: User Profiles & KYC Endpoints', () => {
   const userSecret = 'test-user-secret-key-32-chars-long!';
-  const adminSecret = 'test-admin-secret-key-32-chars-long!';
+  const adminSecret = 'test-user-secret-key-32-chars-long!';
 
   const validUserToken = jwt.sign(
     { sub: 'usr_123', type: 'access', sv: 1 },

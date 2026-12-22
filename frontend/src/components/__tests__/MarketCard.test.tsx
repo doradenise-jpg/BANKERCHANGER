@@ -41,8 +41,13 @@ jest.mock('../market/MarketOddsBar', () => ({
 
 // Mock CountdownTimer — control output per test
 const mockCountdownState = jest.fn<string, []>();
-jest.mock('../../hooks/useMarketCountdown', () => ({
-  useMarketCountdown: () => mockCountdownState(),
+jest.mock('../ui/CountdownTimer', () => ({
+  CountdownTimer: ({ label }: { label?: string }) => (
+    <div data-testid="countdown-timer">
+      {label && <span>{label}</span>}
+      <span>{mockCountdownState()}</span>
+    </div>
+  ),
 }));
 
 // ── Fixtures ──────────────────────────────────────────────────────────────────
@@ -147,8 +152,8 @@ describe('MarketCard', () => {
   describe('navigation', () => {
     it('wraps the card in a link to the market detail page', () => {
       render(<MarketCard market={makeMarket({ market_id: 'mkt-42' })} />);
-      const link = screen.getByRole('link');
-      expect(link).toHaveAttribute('href', '/markets/mkt-42');
+      const link = document.querySelector('a[href="/markets/mkt-42"]');
+      expect(link).toBeInTheDocument();
     });
   });
 

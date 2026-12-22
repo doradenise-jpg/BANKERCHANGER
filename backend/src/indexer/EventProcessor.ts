@@ -1,5 +1,5 @@
 import { pool } from '../config/db';
-import { cacheDeletePattern } from '../services/cache.service';
+import { cacheDeletePattern, invalidateTag, CACHE_TAGS } from '../services/cache.service';
 
 export interface RawStellarEvent {
   contract_address: string;
@@ -98,6 +98,7 @@ export class StellarEventProcessor implements EventProcessor {
         ]
       );
 
+      await invalidateTag(CACHE_TAGS.marketLists);
       console.log(`[Indexer] Market created: ${marketData.market_id}`);
     } catch (err) {
       console.error(`[Indexer] Error handling MarketCreated event:`, err);
@@ -140,6 +141,7 @@ export class StellarEventProcessor implements EventProcessor {
         );
       }
       await client.query('COMMIT');
+      await invalidateTag(CACHE_TAGS.marketLists);
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
@@ -156,6 +158,7 @@ export class StellarEventProcessor implements EventProcessor {
     await pool.query(`UPDATE markets SET status = 'locked', updated_at = NOW() WHERE market_id = $1`, [
       p.market_id,
     ]);
+    await invalidateTag(CACHE_TAGS.marketLists);
   }
 
   private async handleMarketResolved(event: RawStellarEvent): Promise<void> {
@@ -169,6 +172,18 @@ export class StellarEventProcessor implements EventProcessor {
           SET status = 'resolved', outcome = $1, resolved_at = $2, oracle_used = $3, updated_at = NOW()
         WHERE market_id = $4`,
         [p.outcome, event.ledger_close_time, p.oracle_address ?? null, p.market_id]
+      );
+
+      await enqueueWebhookEvent(
+        client,
+        'market.resolved',
+        event.tx_hash || `${p.market_id}:${event.ledger_close_time}`,
+        {
+          id: event.tx_hash,
+          type: 'market.resolved',
+          created_at: event.ledger_close_time,
+          data: p,
+        },
       );
 
       await client.query(
@@ -204,7 +219,7 @@ export class StellarEventProcessor implements EventProcessor {
     await this.creditEngagementStreaks(p.market_id, p.outcome);
 
     await cacheDeletePattern(`market:${p.market_id}*`);
-    await cacheDeletePattern(`markets:*`);
+    await invalidateTag(CACHE_TAGS.marketLists);
   }
 
   /**
@@ -256,6 +271,8 @@ export class StellarEventProcessor implements EventProcessor {
     } finally {
       client.release();
     }
+
+    await invalidateTag(CACHE_TAGS.marketLists);
   }
 
   private async handleWinningsClaimed(event: RawStellarEvent): Promise<void> {

@@ -2,6 +2,7 @@ import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { AppError } from '../utils/AppError';
 import { getEnv } from '../config/env';
+import { verifyJwtWithSecrets } from '../services/jwt-secrets.service';
 import { isSessionRevoked } from '../services/auth.service';
 
 export interface AdminJwtPayload extends jwt.JwtPayload {
@@ -56,8 +57,7 @@ export async function requireAdmin(req: Request, _res: Response, next: NextFunct
     }
 
     const token = authHeader.slice(7);
-    const { JWT_SECRET, JWT_ACCESS_SECRET } = getEnv();
-    const payload = jwt.verify(token, JWT_ACCESS_SECRET || JWT_SECRET) as jwt.JwtPayload;
+    const payload = verifyJwtWithSecrets(token, 'access') as jwt.JwtPayload;
 
     if (payload.type !== 'access') {
       throw new AppError(401, 'Invalid token type');

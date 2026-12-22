@@ -18,12 +18,12 @@ import {
   revokeSessionGroup1ParamsSchema,
   listSessionsGroup1QuerySchema,
 } from '../schemas/authGroup1.schemas';
-import { validateBody, validateParams, validateQuery } from '../api/middleware/validate';
+import { validateBody, validateParams, validateQuery } from '../middleware/validation.middleware';
 import { requireAuth } from '../middleware/auth.middleware';
 import { rateLimit } from '../middleware/rate-limit.middleware';
 import { AppError } from '../utils/AppError';
 import { pool } from '../config/db';
-import { getEnv } from '../config/env';
+import { jwtSigningSecret, verifyJwtWithSecrets } from '../services/jwt-secrets.service';
 
 const router = Router();
 
@@ -152,7 +152,7 @@ router.post(
 
       const userRes = await pool.query(
         `SELECT id, email, username, password_hash, mfa_enabled, session_version, role
-         FROM users WHERE LOWER(email) = $1 LIMIT 1`,
+         FROM users WHERE LOWER(email) = $1 AND deleted_at IS NULL LIMIT 1`,
         [normalizedEmail]
       );
 
@@ -166,13 +166,12 @@ router.post(
         throw new AppError(401, 'Invalid email or password');
       }
 
-      const env = getEnv();
       const sessionVersion = user.session_version ?? 0;
 
       if (user.mfa_enabled) {
         const tempToken = jwt.sign(
           { sub: user.id, type: 'temp_mfa', sv: sessionVersion },
-          env.JWT_SECRET,
+          jwtSigningSecret('temp_mfa'),
           { expiresIn: '5m' }
         );
 
@@ -187,13 +186,13 @@ router.post(
 
       const accessToken = jwt.sign(
         { sub: user.id, type: 'access', role: user.role || 'user', sv: sessionVersion },
-        env.JWT_SECRET,
+        jwtSigningSecret('access'),
         { expiresIn: '15m' }
       );
 
       const refreshToken = jwt.sign(
         { sub: user.id, type: 'refresh', sv: sessionVersion },
-        env.JWT_REFRESH_SECRET || env.JWT_SECRET,
+        jwtSigningSecret('refresh'),
         { expiresIn: '7d' }
       );
 
@@ -229,12 +228,9 @@ router.post(
   async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const { refreshToken } = req.body;
-      const env = getEnv();
-      const secret = env.JWT_REFRESH_SECRET || env.JWT_SECRET;
-
       let payload: jwt.JwtPayload;
       try {
-        payload = jwt.verify(refreshToken, secret) as jwt.JwtPayload;
+        payload = verifyJwtWithSecrets(refreshToken, 'refresh') as jwt.JwtPayload;
       } catch {
         throw new AppError(401, 'Invalid or expired refresh token');
       }
@@ -245,7 +241,7 @@ router.post(
 
       const userId = payload.sub as string;
       const userRes = await pool.query(
-        'SELECT id, session_version, role FROM users WHERE id = $1 LIMIT 1',
+        'SELECT id, session_version, role FROM users WHERE id = $1 AND deleted_at IS NULL LIMIT 1',
         [userId]
       );
 
@@ -260,7 +256,7 @@ router.post(
 
       const newAccessToken = jwt.sign(
         { sub: user.id, type: 'access', role: user.role || 'user', sv: user.session_version ?? 0 },
-        env.JWT_SECRET,
+        jwtSigningSecret('access'),
         { expiresIn: '15m' }
       );
 
@@ -296,7 +292,7 @@ router.post(
       const otpAuthUrl = `otpauth://totp/BANKERCHANGER:${userId}?secret=${secret}&issuer=BANKERCHANGER`;
 
       await pool.query(
-        'UPDATE users SET mfa_secret_pending = $1 WHERE id = $2',
+        'UPDATE users SET mfa_secret_pending = $1 WHERE id = $2 AND deleted_at IS NULL',
         [secret, userId]
       );
 
@@ -326,11 +322,9 @@ router.post(
   async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const { tempToken, code } = req.body;
-      const env = getEnv();
-
       let payload: jwt.JwtPayload;
       try {
-        payload = jwt.verify(tempToken, env.JWT_SECRET) as jwt.JwtPayload;
+        payload = verifyJwtWithSecrets(tempToken, 'temp_mfa') as jwt.JwtPayload;
       } catch {
         throw new AppError(401, 'Invalid or expired temporary MFA token');
       }
@@ -341,7 +335,7 @@ router.post(
 
       const userId = payload.sub as string;
       const userRes = await pool.query(
-        'SELECT id, email, username, session_version, role, mfa_secret, mfa_secret_pending FROM users WHERE id = $1 LIMIT 1',
+        'SELECT id, email, username, session_version, role, mfa_secret, mfa_secret_pending FROM users WHERE id = $1 AND deleted_at IS NULL LIMIT 1',
         [userId]
       );
 
@@ -358,7 +352,7 @@ router.post(
       // If completing pending MFA enrollment, activate it
       if (user.mfa_secret_pending && !user.mfa_secret) {
         await pool.query(
-          'UPDATE users SET mfa_secret = mfa_secret_pending, mfa_secret_pending = NULL, mfa_enabled = true WHERE id = $1',
+          'UPDATE users SET mfa_secret = mfa_secret_pending, mfa_secret_pending = NULL, mfa_enabled = true WHERE id = $1 AND deleted_at IS NULL',
           [userId]
         );
       }
@@ -366,13 +360,13 @@ router.post(
       const sessionVersion = user.session_version ?? 0;
       const accessToken = jwt.sign(
         { sub: user.id, type: 'access', role: user.role || 'user', sv: sessionVersion },
-        env.JWT_SECRET,
+        jwtSigningSecret('access'),
         { expiresIn: '15m' }
       );
 
       const refreshToken = jwt.sign(
         { sub: user.id, type: 'refresh', sv: sessionVersion },
-        env.JWT_REFRESH_SECRET || env.JWT_SECRET,
+        jwtSigningSecret('refresh'),
         { expiresIn: '7d' }
       );
 
@@ -415,7 +409,7 @@ router.post(
       await pool.query(
         `UPDATE users
          SET password_reset_token = $1, password_reset_expires_at = $2
-         WHERE LOWER(email) = $3`,
+         WHERE LOWER(email) = $3 AND deleted_at IS NULL`,
         [tokenHash, expiresAt, email.toLowerCase()]
       );
 
@@ -448,7 +442,7 @@ router.post(
 
       const userRes = await pool.query(
         `SELECT id FROM users
-         WHERE password_reset_token = $1 AND password_reset_expires_at > NOW()
+         WHERE password_reset_token = $1 AND password_reset_expires_at > NOW() AND deleted_at IS NULL
          LIMIT 1`,
         [tokenHash]
       );
@@ -468,7 +462,7 @@ router.post(
              password_reset_expires_at = NULL,
              session_version = COALESCE(session_version, 0) + 1,
              updated_at = NOW()
-         WHERE id = $2`,
+         WHERE id = $2 AND deleted_at IS NULL`,
         [passwordHash, userId]
       );
 

@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from '@jest/globals';
 import express from 'express';
-import request from 'supertest';
+import request from '../helpers/openapi-test-request';
 import treasuryGroup7Router from '../../src/routes/treasuryGroup7.routes';
 import { errorMiddleware } from '../../src/middleware/error.middleware';
 
@@ -115,7 +115,7 @@ describe('Treasury & Fee Management (Endpoint Group 7) Integration Tests', () =>
         .query({ type: 'invalid_type_123' });
 
       expect(res.status).toBe(422);
-      expect(res.body.errors).toBeDefined();
+      expect(res.body.error).toMatchObject({ code: 'VALIDATION_ERROR', details: expect.any(Array) });
     });
   });
 });

@@ -1,5 +1,5 @@
-import { describe, it, expect } from '@jest/globals';
-import { calculateBackoff, computeBackoff, loadBackoffConfigFromEnv, DEFAULT_BACKOFF_CONFIG } from '../backoff';
+import { describe, it, expect, jest } from '@jest/globals';
+import { calculateBackoff, loadBackoffConfigFromEnv, DEFAULT_BACKOFF_CONFIG } from '../backoff';
 
 describe('calculateBackoff', () => {
   const config = { minMs: 1000, maxMs: 5 * 60 * 1000, multiplier: 2 };
@@ -11,8 +11,13 @@ describe('calculateBackoff', () => {
   });
 
   it('caps the delay at maxMs regardless of failure count', () => {
-    const delay = calculateBackoff(100, config);
-    expect(delay).toBeLessThanOrEqual(config.maxMs);
+    const random = jest.spyOn(Math, 'random').mockReturnValue(0.999999);
+    try {
+      const delay = calculateBackoff(100, config);
+      expect(delay).toBe(config.maxMs);
+    } finally {
+      random.mockRestore();
+    }
   });
 
   it('guarantees that 100 random calls to computeBackoff(attempt=20) all return <= max_delay', () => {

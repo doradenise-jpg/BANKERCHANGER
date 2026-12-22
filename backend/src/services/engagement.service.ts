@@ -589,6 +589,15 @@ export class EngagementService {
       return true;
     }
   }
+
+  async markAllNotificationsRead(address: string): Promise<number> {
+    const { rowCount } = await pool.query(
+      `UPDATE user_notifications SET read = TRUE
+        WHERE user_address = $1 AND read = FALSE`,
+      [address],
+    );
+    return rowCount ?? 0;
+  }
 }
 
 export const engagementService = new EngagementService();
