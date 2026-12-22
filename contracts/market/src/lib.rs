@@ -485,6 +485,9 @@ impl Market {
             return Err(ContractError::MarketNotOpen);
         }
 
+        // Lock window enforcement: derive the lock deadline from the fight's
+        // scheduled start minus the configured lock_before_secs and reject any
+        // bet submitted at or after that deadline.
         let lock_threshold = state
             .fight
             .scheduled_at
@@ -492,6 +495,15 @@ impl Market {
         if env.ledger().timestamp() >= lock_threshold {
             return Err(ContractError::BettingClosed);
         }
+
+        // Fee calculation (round up so small bets still pay at least 1 stroop).
+        // Uses mul_div_ceil to avoid truncating toward zero and undercollecting.
+        let _fee = boxmeout_shared::math::mul_div_ceil(
+            amount,
+            state.config.fee_bps as i128,
+            10_000,
+        )
+        .map_err(|_| ContractError::MathOverflow)?;
 
         if amount <= 0 {
             return Err(ContractError::InvalidAmount);
@@ -1076,6 +1088,14 @@ impl Market {
             Self::get_oracle_raw_key(&env, &oracle)?.ok_or(ContractError::NotOracle)?;
 
         let mut state = Self::load_state(&env)?;
+        // Guard against a second resolution: once an outcome has been recorded
+        // or the market is already Resolved, further reports must be rejected so
+        // the winning side cannot be overwritten and payouts corrupted.
+        if state.status == MarketStatus::Resolved
+            || matches!(state.outcome, OptionalOutcome::Some(_))
+        {
+            return Err(ContractError::InvalidMarketStatus);
+        }
         if state.status != MarketStatus::Locked {
             return Err(ContractError::InvalidMarketStatus);
         }
@@ -1328,10 +1348,9 @@ impl Market {
     /// State is NOT re-read after any token transfer.
     /// Calculates the platform fee on the total pool, accounting for state rent costs.
     pub fn calculate_fee(total_pool: i128, fee_bps: u32) -> Result<i128, ContractError> {
-        total_pool
-            .checked_mul(fee_bps as i128)
-            .and_then(|v| v.checked_div(10_000))
-            .ok_or(ContractError::InsufficientAmount)
+        // Round up so any positive pool pays at least 1 stroop of fee.
+        boxmeout_shared::math::mul_div_ceil(total_pool, fee_bps as i128, 10_000)
+            .map_err(|_| ContractError::MathOverflow)
     }
 
     pub fn claim_winnings(
@@ -1913,9 +1932,13 @@ impl Market {
         if winning_pool == 0 {
             return 0;
         }
-        let fee = match hypo_total.checked_mul(state.config.fee_bps as i128).and_then(|v| v.checked_div(10_000)) {
-            Some(f) => f,
-            None => return 0,
+        let fee = match boxmeout_shared::math::mul_div_ceil(
+            hypo_total,
+            state.config.fee_bps as i128,
+            10_000,
+        ) {
+            Ok(f) => f,
+            Err(_) => return 0,
         };
         let net_pool = match hypo_total.checked_sub(fee) {
             Some(n) => n,

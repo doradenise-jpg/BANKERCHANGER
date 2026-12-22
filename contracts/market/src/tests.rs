@@ -10534,3 +10534,202 @@ mod cancellation_and_state_tests {
         );
     }
 }
+
+// ============================================================
+// ISSUE #1199/#1200/#1201: lock window, fee rounding, double resolve
+// ============================================================
+#[cfg(test)]
+mod market_fix_tests {
+    use soroban_sdk::{
+        testutils::{Address as _, Ledger, LedgerInfo},
+        Address, Env, String,
+    };
+
+    use crate::Market;
+    use boxmeout_shared::errors::ContractError;
+    use boxmeout_shared::types::{
+        BetSide, FightDetails, MarketConfig, MarketState, MarketStatus, OptionalOracleRole,
+        OptionalOutcome, Outcome,
+    };
+
+    fn default_fight(env: &Env, scheduled_at: u64) -> FightDetails {
+        FightDetails {
+            match_id: String::from_str(env, "FURY-USYK-2025"),
+            fighter_a: String::from_str(env, "Fury"),
+            fighter_b: String::from_str(env, "Usyk"),
+            weight_class: String::from_str(env, "Heavyweight"),
+            scheduled_at,
+            venue: String::from_str(env, "Riyadh"),
+            title_fight: true,
+        }
+    }
+
+    fn default_config() -> MarketConfig {
+        MarketConfig {
+            min_bet_amount: 1,
+            max_bet: 100_000_000_000,
+            max_bet_share_bps: 10_000,
+            fee_bps: 200,
+            lock_before_secs: 3600,
+            resolution_window: 86400,
+            tier: 0,
+            dispute_cooldown_ledgers: 0,
+            dispute_cooldown_secs: 0,
+        }
+    }
+
+    fn setup_market(
+        env: &Env,
+        scheduled_at: u64,
+        timestamp: u64,
+    ) -> (crate::MarketClient<'static>, Address, Address) {
+        env.mock_all_auths();
+        env.ledger().set(LedgerInfo {
+            timestamp,
+            protocol_version: 22,
+            sequence_number: 100,
+            network_id: Default::default(),
+            base_reserve: 1,
+            min_temp_entry_ttl: 16,
+            min_persistent_entry_ttl: 4096,
+            max_entry_ttl: 6_311_520,
+        });
+
+        let factory = Address::generate(env);
+        let treasury = Address::generate(env);
+        let contract_id = env.register(Market, ());
+        let client = crate::MarketClient::new(env, &contract_id);
+        client.initialize(
+            &factory,
+            &1u64,
+            &default_fight(env, scheduled_at),
+            &default_config(),
+            &treasury,
+            &0,
+        );
+        (client, factory, contract_id)
+    }
+
+    fn mint(env: &Env, token: &Address, to: &Address, amount: i128) {
+        soroban_sdk::token::StellarAssetClient::new(env, token).mint(to, &amount);
+    }
+
+    fn register_token(env: &Env) -> Address {
+        let admin = Address::generate(env);
+        env.register_stellar_asset_contract_v2(admin).address()
+    }
+
+    /// (a) A bet placed after the lock deadline must revert with BettingClosed.
+    #[test]
+    fn test_place_bet_reverts_after_lock_deadline() {
+        let env = Env::default();
+        let scheduled_at = 100_000u64;
+        let lock_before_secs = default_config().lock_before_secs;
+        let lock_threshold = scheduled_at - lock_before_secs;
+        // One second past the lock deadline.
+        let (client, _factory, _contract_id) =
+            setup_market(&env, scheduled_at, lock_threshold + 1);
+
+        let token = register_token(&env);
+        let bettor = Address::generate(&env);
+        mint(&env, &token, &bettor, 1_000);
+
+        let result = client.try_place_bet(&bettor, &BetSide::FighterA, &1_000, &token, &0);
+        assert_eq!(result, Err(Ok(ContractError::BettingClosed)));
+    }
+
+    /// (a) Control: a bet placed before the lock deadline succeeds.
+    #[test]
+    fn test_place_bet_succeeds_before_lock_deadline() {
+        let env = Env::default();
+        let scheduled_at = 100_000u64;
+        let lock_before_secs = default_config().lock_before_secs;
+        let lock_threshold = scheduled_at - lock_before_secs;
+        // One second before the lock deadline.
+        let (client, _factory, _contract_id) =
+            setup_market(&env, scheduled_at, lock_threshold - 1);
+
+        let token = register_token(&env);
+        let bettor = Address::generate(&env);
+        mint(&env, &token, &bettor, 1_000);
+
+        client.place_bet(&bettor, &BetSide::FighterA, &1_000, &token, &0);
+        assert_eq!(client.get_pool_sizes(), (1_000, 0, 0));
+    }
+
+    /// (b) A tiny bet must still be charged at least 1 stroop of fee (round up).
+    #[test]
+    fn test_fee_rounds_up_for_small_bet() {
+        let env = Env::default();
+        let (client, _factory, _contract_id) = setup_market(&env, 100_000, 1_000);
+
+        let token = register_token(&env);
+        let bettor = Address::generate(&env);
+        mint(&env, &token, &bettor, 40);
+
+        // fee_bps = 200 (2%). 40 * 200 / 10_000 = 0.8 → must round up to 1.
+        client.place_bet(&bettor, &BetSide::FighterA, &40, &token, &0);
+
+        let bet = client.get_bet(&bettor).expect("bet must be recorded");
+        assert_eq!(bet.amount, 40);
+        assert_eq!(bet.fee_paid, 1, "fee must never truncate to zero");
+    }
+
+    /// (b) A normal bet's fee matches the rounded-up value.
+    #[test]
+    fn test_fee_rounds_up_for_normal_bet() {
+        let env = Env::default();
+        let (client, _factory, _contract_id) = setup_market(&env, 100_000, 1_000);
+
+        let token = register_token(&env);
+        let bettor = Address::generate(&env);
+        mint(&env, &token, &bettor, 1_000);
+
+        // 1_000 * 200 / 10_000 = 20 exactly.
+        client.place_bet(&bettor, &BetSide::FighterA, &1_000, &token, &0);
+
+        let bet = client.get_bet(&bettor).expect("bet must be recorded");
+        assert_eq!(bet.fee_paid, 20);
+    }
+
+    /// (c) resolve_market must revert on a second call and leave state untouched.
+    #[test]
+    fn test_resolve_market_cannot_be_called_twice() {
+        let env = Env::default();
+        let (client, _factory, contract_id) = setup_market(&env, 100_000, 1_000);
+
+        let token = register_token(&env);
+        let bettor = Address::generate(&env);
+        mint(&env, &token, &bettor, 1_000);
+        client.place_bet(&bettor, &BetSide::FighterA, &1_000, &token, &0);
+
+        // Seed a resolved market state directly so we can exercise resolve_market.
+        let mut stored = client.get_state();
+        stored.status = MarketStatus::Resolved;
+        stored.outcome = OptionalOutcome::Some(Outcome::FighterA);
+        stored.oracle_used = OptionalOracleRole::Some(boxmeout_shared::types::OracleRole::Primary);
+        stored.resolved_at = 50_000;
+        let original_pool_a = stored.pool_a;
+        let original_pool_b = stored.pool_b;
+        let original_pool_draw = stored.pool_draw;
+        let original_total_pool = stored.total_pool;
+        env.as_contract(&contract_id, || {
+            env.storage().persistent().set(&"STATE", &stored);
+        });
+
+        // Second resolution attempt with a different outcome must revert.
+        let result = client.try_resolve_market(&Outcome::FighterB);
+        assert!(result.is_err(), "second resolve_market must revert");
+
+        // Original outcome and pool values must be unchanged.
+        let after: MarketState = env.as_contract(&contract_id, || {
+            env.storage().persistent().get(&"STATE").unwrap()
+        });
+        assert_eq!(after.status, MarketStatus::Resolved);
+        assert_eq!(after.outcome, OptionalOutcome::Some(Outcome::FighterA));
+        assert_eq!(after.pool_a, original_pool_a);
+        assert_eq!(after.pool_b, original_pool_b);
+        assert_eq!(after.pool_draw, original_pool_draw);
+        assert_eq!(after.total_pool, original_total_pool);
+    }
+}

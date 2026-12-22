@@ -31,6 +31,49 @@ pub fn mul_div(a: i128, b: i128, c: i128) -> Result<i128, ContractError> {
     }
 }
 
+/// Computes `(a * b) / c` with a 256-bit intermediate, rounding toward positive infinity.
+/// The final quotient must fit in i128; zero divisors and unrepresentable results
+/// return `MathOverflow`.
+pub fn mul_div_ceil(a: i128, b: i128, c: i128) -> Result<i128, ContractError> {
+    if c == 0 {
+        return Err(ContractError::MathOverflow);
+    }
+    let negative = (a < 0) ^ (b < 0) ^ (c < 0);
+    let product = U256::new(a.unsigned_abs())
+        .checked_mul(U256::new(b.unsigned_abs()))
+        .ok_or(ContractError::MathOverflow)?;
+    let divisor = U256::new(c.unsigned_abs());
+    let quotient = product
+        .checked_div(divisor)
+        .ok_or(ContractError::MathOverflow)?;
+    let remainder = product
+        .checked_rem(divisor)
+        .ok_or(ContractError::MathOverflow)?;
+    // Round toward positive infinity: for a positive result, any remainder bumps the
+    // quotient up by one; for a negative result, truncation already rounds up.
+    let rounded = if !negative && remainder > U256::ZERO {
+        quotient
+            .checked_add(U256::ONE)
+            .ok_or(ContractError::MathOverflow)?
+    } else {
+        quotient
+    };
+    let limit = if negative { 1u128 << 127 } else { i128::MAX as u128 };
+    if rounded > U256::new(limit) {
+        return Err(ContractError::MathOverflow);
+    }
+    let magnitude = rounded.as_u128();
+    if negative {
+        if magnitude == (1u128 << 127) {
+            Ok(i128::MIN)
+        } else {
+            Ok(-(magnitude as i128))
+        }
+    } else {
+        Ok(magnitude as i128)
+    }
+}
+
 /// Returns |a - b| without overflow for any i128 pair.
 pub fn abs_diff(a: i128, b: i128) -> i128 {
     if a >= b {
@@ -90,6 +133,19 @@ mod tests {
         assert_eq!(mul_div(i128::MIN, 1, 1), Ok(i128::MIN));
         assert_eq!(mul_div(MAX, 2, 1), Err(ContractError::MathOverflow));
         assert_eq!(mul_div(1, 1, 0), Err(ContractError::MathOverflow));
+    }
+
+    #[test]
+    fn mul_div_ceil_rounds_up() {
+        assert_eq!(mul_div_ceil(40, 200, 10_000), Ok(1));
+        assert_eq!(mul_div_ceil(50, 200, 10_000), Ok(1));
+        assert_eq!(mul_div_ceil(10_000_000, 200, 10_000), Ok(200_000));
+        assert_eq!(mul_div_ceil(0, 200, 10_000), Ok(0));
+        assert_eq!(mul_div_ceil(200, 0, 10_000), Ok(0));
+        assert_eq!(mul_div_ceil(1, 1, 0), Err(ContractError::MathOverflow));
+        assert_eq!(mul_div_ceil(MAX, 2, 1), Err(ContractError::MathOverflow));
+        assert_eq!(mul_div_ceil(MAX, 2, 2), Ok(MAX));
+        assert_eq!(mul_div_ceil(i128::MIN, 1, 1), Ok(i128::MIN));
     }
 
     #[test]
