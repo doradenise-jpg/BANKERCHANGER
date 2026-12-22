@@ -13,6 +13,7 @@ import { pool } from '../config/db';
 import { rpc, Address, xdr } from '@stellar/stellar-sdk';
 import { subscribeToContractEvents, fetchHistoricalEvents } from '../services/StellarService';
 import { cacheDeletePattern } from '../services/cache.service';
+import { publishIndexedEvent } from './indexedEventPublisher';
 
 // Raw event shape returned by Stellar RPC / Horizon
 export interface RawStellarEvent {
@@ -346,6 +347,8 @@ export async function processEvent(event: RawStellarEvent): Promise<void> {
     }
   } catch (err) {
     console.error(`Error processing event ${event.tx_hash}:`, err);
+  } finally {
+    publishIndexedEvent(event);
   }
 }
 

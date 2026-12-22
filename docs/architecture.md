@@ -97,7 +97,10 @@ The indexer runs as a standalone TypeScript process that:
 2. Filters events by contract ID and topic.
 3. Parses `scVal` event payloads.
 4. Upserts event data into PostgreSQL.
-5. Maintains a cursor (`indexer_checkpoints` table) for crash recovery.
+5. Publishes each indexed event to Redis Pub/Sub (`indexed_events`) and appends it to the `indexed_events:stream` Redis Stream.
+6. Maintains a cursor (`indexer_checkpoints` table) for crash recovery.
+
+The stream stores each complete raw event as JSON in its `event` field. Backend consumers can create a consumer group on `indexed_events:stream`, read pending/new entries with `XREADGROUP`, and acknowledge successfully handled entries with `XACK`. Pub/Sub remains available for live notifications; the stream provides the backlog for consumers that reconnect after missing notifications.
 
 ### Backend API
 
