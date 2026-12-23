@@ -688,8 +688,11 @@ impl Treasury {
         env.storage().persistent().get(&PENDING_ADMIN)
     }
 
-    pub fn get_admin(env: Env) -> Address {
-        env.storage().persistent().get(&ADMIN).unwrap()
+    pub fn get_admin(env: Env) -> Result<Address, ContractError> {
+        env.storage()
+            .persistent()
+            .get(&ADMIN)
+            .ok_or(ContractError::Unauthorized)
     }
 
     pub fn get_audit_entry(env: Env, index: u64) -> Option<AuditEntry> {
@@ -1075,7 +1078,7 @@ mod tests {
         // Advance to 86,400s -> succeeds
         set_time(&env, 86_400);
         assert!(client.try_accept_admin(&new_admin).is_ok());
-        assert_eq!(client.get_admin(), new_admin);
+        assert_eq!(client.get_admin(), Ok(new_admin));
     }
 
     #[test]
@@ -1214,7 +1217,7 @@ mod tests {
 
         // State survives the upgrade.
         assert_eq!(client.get_accumulated_fees(&token), 250_000i128);
-        assert_eq!(client.get_admin(), admin);
+        assert_eq!(client.get_admin(), Ok(admin));
 
         // Metadata persists and reflects the upgrade.
         let metadata = client.get_contract_metadata().unwrap();

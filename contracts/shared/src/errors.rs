@@ -161,6 +161,8 @@ impl ContractError {
     pub const ArithmeticOverflow: Self = Self::MathOverflow;
     /// AMM could not allocate shares for the requested bet.
     pub const ZeroSharesAllocated: Self = Self::SlippageExceeded;
+    /// Legacy name for `InsufficientConfirmations`.
+    pub const ConfirmationThresholdNotMet: Self = Self::InsufficientConfirmations;
 }
 
 impl ContractError {
