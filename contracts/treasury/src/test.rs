@@ -291,7 +291,7 @@ fn test_withdraw_fees_admin_succeeds() {
 
     let recipient = Address::generate(&env);
     let withdraw_amount = 4_000_000_i128;
-    client.withdraw_fees(&admin, &recipient, &withdraw_amount);
+    client.withdraw_fees(&admin, &token, &withdraw_amount, &recipient);
 
     let state = client.get_treasury_state();
     assert_eq!(state.total_balance, amount - withdraw_amount);
@@ -315,13 +315,17 @@ fn test_withdraw_fees_non_admin_fails() {
 
     let non_admin = Address::generate(&env);
     let recipient = Address::generate(&env);
-    let result = client.try_withdraw_fees(&non_admin, &recipient, &1_000_000_i128);
+    let result = client.try_withdraw_fees(&non_admin, &token, &1_000_000_i128, &recipient);
     assert!(result.is_err());
     assert_eq!(result.unwrap_err(), Ok(ContractError::Unauthorized));
 
     // Balance unchanged after failed withdrawal.
     let state = client.get_treasury_state();
     assert_eq!(state.total_balance, amount);
+
+    // Recipient received nothing.
+    let token_client = soroban_sdk::token::TokenClient::new(&env, &token);
+    assert_eq!(token_client.balance(&recipient), 0);
 }
 
 #[test]
@@ -336,7 +340,7 @@ fn test_withdraw_fees_invalid_amount_fails() {
     client.deposit_fees(&market, &token, &amount);
 
     let recipient = Address::generate(&env);
-    let result = client.try_withdraw_fees(&admin, &recipient, &0_i128);
+    let result = client.try_withdraw_fees(&admin, &token, &0_i128, &recipient);
     assert!(result.is_err());
     assert_eq!(result.unwrap_err(), Ok(ContractError::InvalidAmount));
 }
@@ -353,7 +357,7 @@ fn test_withdraw_fees_exceeding_balance_fails() {
     client.deposit_fees(&market, &token, &amount);
 
     let recipient = Address::generate(&env);
-    let result = client.try_withdraw_fees(&admin, &recipient, &(amount + 1));
+    let result = client.try_withdraw_fees(&admin, &token, &(amount + 1), &recipient);
     assert!(result.is_err());
     assert_eq!(result.unwrap_err(), Ok(ContractError::InsufficientBalance));
 
@@ -381,7 +385,7 @@ fn test_balance_tracking_multiple_markets() {
     assert_eq!(state.total_fees_collected, 10_000_000);
 
     let recipient = Address::generate(&env);
-    client.withdraw_fees(&admin, &recipient, &5_000_000_i128);
+    client.withdraw_fees(&admin, &token, &5_000_000_i128, &recipient);
 
     let state2 = client.get_treasury_state();
     assert_eq!(state2.total_balance, 5_000_000);
