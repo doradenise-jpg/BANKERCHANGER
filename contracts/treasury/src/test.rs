@@ -451,3 +451,83 @@ fn test_upgrade_contract_rejects_non_admin() {
     assert!(result.is_err());
     assert_eq!(result.unwrap_err(), Ok(ContractError::Unauthorized));
 }
+
+// ── Issue #1216 — Treasury edge-case coverage ─────────────────────────────────
+
+#[test]
+fn test_concurrent_withdrawals_only_debit_once() {
+    let env = Env::default();
+    let (client, admin, token) = setup_treasury(&env);
+    let market = Address::generate(&env);
+    client.approve_market(&admin, &market);
+
+    let amount = 10_000_000_i128;
+    soroban_sdk::token::StellarAssetClient::new(&env, &token).mint(&market, &amount);
+    client.deposit_fees(&market, &token, &amount);
+
+    // Two withdrawals each requesting 60% of the balance: only the first can succeed.
+    let recipient_a = Address::generate(&env);
+    let recipient_b = Address::generate(&env);
+    let withdraw_amount = 6_000_000_i128;
+
+    client.withdraw_fees(&admin, &recipient_a, &withdraw_amount);
+
+    let second = client.try_withdraw_fees(&admin, &recipient_b, &withdraw_amount);
+    assert!(second.is_err());
+    assert_eq!(second.unwrap_err(), Ok(ContractError::InsufficientBalance));
+
+    // Balance debited exactly once; the second recipient received nothing.
+    let state = client.get_treasury_state();
+    assert_eq!(state.total_balance, amount - withdraw_amount);
+    assert_eq!(state.total_fees_collected, amount);
+
+    let token_client = soroban_sdk::token::TokenClient::new(&env, &token);
+    assert_eq!(token_client.balance(&recipient_a), withdraw_amount);
+    assert_eq!(token_client.balance(&recipient_b), 0);
+}
+
+#[test]
+fn test_withdraw_fees_zero_balance_fails_without_mutation() {
+    let env = Env::default();
+    let (client, admin, _token) = setup_treasury(&env);
+
+    let state_before = client.get_treasury_state();
+    assert_eq!(state_before.total_balance, 0);
+
+    let recipient = Address::generate(&env);
+    let result = client.try_withdraw_fees(&admin, &recipient, &1_000_000_i128);
+    assert!(result.is_err());
+    assert_eq!(result.unwrap_err(), Ok(ContractError::InsufficientBalance));
+
+    let state_after = client.get_treasury_state();
+    assert_eq!(state_after.total_balance, 0);
+    assert_eq!(state_after.total_fees_collected, 0);
+}
+
+#[test]
+fn test_deposit_fees_overflow_fails_without_mutation() {
+    let env = Env::default();
+    let (client, admin, token) = setup_treasury(&env);
+    let market = Address::generate(&env);
+    client.approve_market(&admin, &market);
+
+    // Drive the stored balance to i128::MAX so any further deposit overflows.
+    let max_balance = i128::MAX;
+    let token_admin = soroban_sdk::token::StellarAssetClient::new(&env, &token);
+    token_admin.mint(&market, &max_balance);
+    client.deposit_fees(&market, &token, &max_balance);
+
+    let state_before = client.get_treasury_state();
+    assert_eq!(state_before.total_balance, max_balance);
+
+    // A single stroop more would overflow the checked_add.
+    token_admin.mint(&market, &1_i128);
+    let result = client.try_deposit_fees(&market, &token, &1_i128);
+    assert!(result.is_err());
+    assert_eq!(result.unwrap_err(), Ok(ContractError::ArithmeticOverflow));
+
+    // Stored balance is unchanged after the rejected deposit.
+    let state_after = client.get_treasury_state();
+    assert_eq!(state_after.total_balance, max_balance);
+    assert_eq!(state_after.total_fees_collected, max_balance);
+}
