@@ -479,7 +479,9 @@ export async function getMarketById(market_id: string): Promise<MarketWithOdds> 
   const market = await db().findMarketById(market_id);
   if (!market) throw AppError.notFound(`Market not found: ${market_id}`);
 
-  const odds = await getMarketOdds(market_id);
+  const odds = market.status === 'resolved' && market.resolution_odds
+    ? market.resolution_odds
+    : await getMarketOdds(market_id);
   const result: MarketWithOdds = {
     ...market,
     odds,
@@ -780,9 +782,19 @@ export async function getBettorStats(bettor_address: string): Promise<BettorStat
   const bets = await getBetsByAddress(bettor_address);
   const total_bets = bets.length;
   const total_wagered_xlm = bets.reduce((sum, bet) => sum + Number(bet.amount) / 10_000_000, 0);
+  const marketStatuses = new Map(
+    (await Promise.all([...new Set(bets.map((bet) => bet.market_id))]
+      .map(async (marketId) => [marketId, (await db().findMarketById(marketId))?.status] as const))),
+  );
   const total_winnings_xlm = bets
     .filter((bet) => bet.claimed && bet.payout)
-    .reduce((sum, bet) => sum + Number(bet.payout ?? '0') / 10_000_000, 0);
+    .reduce((sum, bet) => {
+      const payout = Number(bet.payout ?? '0');
+      const refundedStake = marketStatuses.get(bet.market_id) === 'cancelled'
+        ? Number(bet.amount)
+        : 0;
+      return sum + (payout - refundedStake) / 10_000_000;
+    }, 0);
 
   const outcomeCounts = bets.reduce<Record<string, number>>((counts, bet) => {
     counts[bet.side] = (counts[bet.side] ?? 0) + 1;
@@ -977,7 +989,13 @@ export async function getPortfolioByAddress(
   const total_staked_xlm = bets.reduce((s, b) => s + Number(b.amount) / 10_000_000, 0);
   const total_won_xlm = bets
     .filter(b => b.claimed && b.payout)
-    .reduce((s, b) => s + Number(b.payout) / 10_000_000, 0);
+    .reduce((s, b) => {
+      const payout = Number(b.payout);
+      const refundedStake = marketMap.get(b.market_id)?.status === 'cancelled'
+        ? Number(b.amount)
+        : 0;
+      return s + (payout - refundedStake) / 10_000_000;
+    }, 0);
   const total_lost_xlm = past_bets
     .filter(b => marketMap.get(b.market_id)?.outcome !== b.side)
     .reduce((s, b) => s + Number(b.amount) / 10_000_000, 0);

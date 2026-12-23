@@ -4,6 +4,7 @@ import {
   getMarkets,
   getMarketById,
   getMarketOdds,
+  getBettorStats,
   getPortfolioByAddress,
   getBetsByMarket,
   simulateProjectedPayout,
@@ -56,6 +57,7 @@ function makeMarket(overrides: Partial<Market> = {}): Market {
     fee_bps: 200,
     lock_before_secs: 3600,
     resolved_at: null,
+    resolution_odds: null,
     oracle_used: null,
     created_at: new Date(),
     updated_at: new Date(),
@@ -230,6 +232,47 @@ describe('MarketService', () => {
   it('getMarketById() includes live odds from getMarketOdds()', async () => {
     const market = await getMarketById('mkt-1');
     expect(market.odds).toEqual({ odds_a: 3333, odds_b: 3333, odds_draw: 3333 });
+  });
+
+  it('getMarketById() returns the frozen odds for a resolved market', async () => {
+    const resolutionOdds = { odds_a: 6000, odds_b: 3000, odds_draw: 1000 };
+    setDbAdapter({
+      findMarkets: jest.fn().mockResolvedValue([]),
+      findMarketById: jest.fn().mockResolvedValue(makeMarket({
+        market_id: 'mkt-resolved',
+        status: 'resolved',
+        resolution_odds: resolutionOdds,
+      })),
+      findBetsByAddress: jest.fn().mockResolvedValue([]),
+      findBetsByMarket: jest.fn().mockResolvedValue([]),
+      updateMarketStatus: jest.fn(),
+    });
+
+    await expect(getMarketById('mkt-resolved')).resolves.toMatchObject({ odds: resolutionOdds });
+  });
+
+  it('does not count a cancelled-market refund as winnings', async () => {
+    const refundedBet = makeBet({
+      market_id: 'mkt-cancelled-refund',
+      amount: '50000000',
+      claimed: true,
+      payout: '50000000',
+    });
+    setDbAdapter({
+      findMarkets: jest.fn().mockResolvedValue([]),
+      findMarketById: jest.fn().mockImplementation((id: string) =>
+        Promise.resolve(id === refundedBet.market_id
+          ? makeMarket({ market_id: id, status: 'cancelled' })
+          : null),
+      ),
+      findBetsByAddress: jest.fn().mockResolvedValue([refundedBet]),
+      findBetsByMarket: jest.fn().mockResolvedValue([]),
+      updateMarketStatus: jest.fn(),
+    });
+
+    await expect(getBettorStats('GAAA')).resolves.toMatchObject({
+      total_winnings_xlm: 0,
+    });
   });
 
   // 4 ─────────────────────────────────────────────────────────────────────────
@@ -428,7 +471,7 @@ describe('MarketService', () => {
       makeBet({ id: 3, market_id: 'resolved-win', amount: '40000000' }),
       makeBet({ id: 4, market_id: 'resolved-win', amount: '50000000', claimed: true, payout: '80000000' }),
       makeBet({ id: 5, market_id: 'resolved-loss', amount: '60000000' }),
-      makeBet({ id: 6, market_id: 'cancelled', amount: '70000000' }),
+      makeBet({ id: 6, market_id: 'cancelled', amount: '70000000', claimed: true, payout: '70000000' }),
     ];
     const markets = [
       makeMarket({ market_id: 'open', status: 'open' }),

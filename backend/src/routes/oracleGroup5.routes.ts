@@ -15,7 +15,7 @@ import { requireAdmin } from '../middleware/admin.middleware';
 import { rateLimit } from '../middleware/rate-limit.middleware';
 import { AppError } from '../utils/AppError';
 import { pool } from '../config/db';
-import { invalidateMarketListCache } from '../services/MarketService';
+import { invalidateMarketCache, invalidateMarketListCache } from '../services/MarketService';
 
 const router = Router();
 
@@ -149,6 +149,7 @@ router.post(
       });
 
       await client.query('COMMIT');
+      await invalidateMarketCache(market_id);
       await invalidateMarketListCache();
 
       res.status(200).json({
@@ -306,6 +307,7 @@ router.post(
         data: { market_id, outcome: final_outcome },
       });
       await client.query('COMMIT');
+      await invalidateMarketCache(market_id);
 
       res.status(200).json({
         success: true,

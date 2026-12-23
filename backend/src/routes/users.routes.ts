@@ -1,5 +1,5 @@
 // backend/src/routes/users.routes.ts - User Routes
-import { Router, Response, NextFunction } from 'express';
+import { Router, Request, Response, NextFunction } from 'express';
 import { usersController } from '../api/controllers/UsersController.js';
 import { requireAuth } from '../middleware/auth.middleware.js';
 import { requireAdmin } from '../middleware/admin.middleware.js';
@@ -8,6 +8,9 @@ import { updateProfileBody } from '../schemas/validation.schemas.js';
 import { AuthenticatedRequest } from '../types/auth.types.js';
 import { UserRepository } from '../repositories/user.repository.js';
 import { rateLimit } from '../middleware/rate-limit.middleware.js';
+import { AppError } from '../utils/AppError.js';
+import { auditLog } from '../services/auditLog.service.js';
+import { pool } from '../config/db.js';
 
 const router = Router();
 const userRepository = new UserRepository();
@@ -93,6 +96,63 @@ router.patch(
   validateBody(updateProfileBody),
   usersController.updateMyProfile.bind(usersController)
 );
+
+/**
+ * @swagger
+ * /api/users/me:
+ *   delete:
+ *     summary: Delete the authenticated user's account
+ *     tags: [Users]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: Account deleted
+ *       401:
+ *         description: Unauthorized
+ *       404:
+ *         description: User not found
+ */
+router.delete('/me', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
+  let client: Awaited<ReturnType<typeof pool.connect>> | undefined;
+  try {
+    const userId = (req as unknown as Record<string, unknown>).userId;
+    if (typeof userId !== 'string') throw AppError.unauthorized('Authentication required');
+
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      'SELECT id FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE',
+      [userId],
+    );
+    if (rows.length === 0) throw AppError.notFound('User not found');
+
+    const { rows: deletedUsers } = await client.query(
+      `UPDATE users
+       SET deleted_at = NOW(), updated_at = NOW(), session_version = COALESCE(session_version, 0) + 1
+       WHERE id = $1 AND deleted_at IS NULL
+       RETURNING deleted_at`,
+      [userId],
+    );
+    if (deletedUsers.length === 0) throw AppError.notFound('User not found');
+
+    await auditLog.write({
+      adminId: null,
+      action: 'user_delete',
+      targetId: userId,
+      beforeState: { deleted_at: null },
+      afterState: { deleted_at: deletedUsers[0].deleted_at },
+    }, client);
+    await client.query('COMMIT');
+
+    res.status(200).json({ success: true, message: 'Account deleted successfully' });
+  } catch (err) {
+    if (client) await client.query('ROLLBACK');
+    next(err);
+  } finally {
+    client?.release();
+  }
+});
 
 /**
  * @swagger

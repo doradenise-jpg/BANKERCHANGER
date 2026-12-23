@@ -36,6 +36,7 @@ export const markets = pgTable(
     total_pool: numeric('total_pool').default('0'),
     fee_bps: integer('fee_bps').default(200),
     resolved_at: timestamp('resolved_at', { withTimezone: true }),
+    resolution_odds: jsonb('resolution_odds'),
     oracle_used: text('oracle_used'),
     lock_before_secs: integer('lock_before_secs').default(3600),
     created_at: timestamp('created_at', { withTimezone: true }).defaultNow(),

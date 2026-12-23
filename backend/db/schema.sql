@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS markets (
   total_pool       NUMERIC     NOT NULL DEFAULT 0,
   fee_bps          INTEGER     NOT NULL DEFAULT 200,
   resolved_at      TIMESTAMPTZ,
+  resolution_odds  JSONB,
   oracle_used      TEXT,
   created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),

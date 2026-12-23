@@ -32,6 +32,11 @@ export interface Market {
   /** Seconds before scheduled_at to stop accepting bets (default 3600) */
   lock_before_secs: number;
   resolved_at: Date | null;
+  resolution_odds?: {
+    odds_a: number;
+    odds_b: number;
+    odds_draw: number;
+  } | null;
   oracle_used: 'primary' | 'fallback' | 'admin' | null;
   created_at: Date;
   updated_at: Date;

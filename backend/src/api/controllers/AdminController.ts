@@ -14,6 +14,7 @@ import {
   bulkPauseMarkets,
   bulkCancelMarkets,
   updateMarketStatus,
+  invalidateMarketCache,
   invalidateMarketListCache,
 } from '../../services/MarketService';
 import { pool } from '../../config/db';
@@ -324,6 +325,7 @@ export async function resolveDispute(
       data: { market_id, outcome },
     });
     await client.query('COMMIT');
+    await invalidateMarketCache(market_id);
   } catch (err) {
     await client.query('ROLLBACK');
     throw err;
@@ -338,6 +340,7 @@ export async function resolveDispute(
      WHERE market_id = $2`,
     [final_outcome, market_id],
   );
+  await invalidateMarketCache(market_id);
   await invalidateMarketListCache();
 
   const updatedMarket = await db().findMarketById(market_id);
