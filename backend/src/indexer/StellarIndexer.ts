@@ -9,14 +9,8 @@
 import { pool } from '../config/db';
 import { rpc, Address, xdr } from '@stellar/stellar-sdk';
 import { subscribeToContractEvents, fetchHistoricalEvents } from '../services/StellarService';
-import { cacheDeletePattern, invalidateTag, CACHE_TAGS } from '../services/cache.service';
-import { tryGetActivityFeed, getActivityFeedIfInitialized, type ActivityEvent } from '../websocket/realtime';
-import {
-  findMissingRanges,
-  getProcessedRanges,
-  getLastProcessedLedger as getTrackerLastProcessed,
-  recordProcessedRange,
-} from './ledgerTracker';
+import { cacheDeletePattern } from '../services/cache.service';
+import { publishIndexedEvent } from './indexedEventPublisher';
 
 // Raw event shape returned by Stellar RPC / Horizon
 export interface RawStellarEvent {
@@ -550,15 +544,9 @@ export async function processEvent(event: RawStellarEvent): Promise<void> {
       );
     }
   } catch (err) {
-    log.error(
-      {
-        err,
-        eventType: event.event_type,
-        txHash: event.tx_hash,
-        ledgerSequence: event.ledger_sequence,
-      },
-      'Error processing event',
-    );
+    console.error(`Error processing event ${event.tx_hash}:`, err);
+  } finally {
+    publishIndexedEvent(event);
   }
 }
 

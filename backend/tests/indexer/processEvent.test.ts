@@ -29,9 +29,21 @@ jest.mock('../../src/services/StellarService', () => ({
   fetchHistoricalEvents: jest.fn(),
 }));
 
+jest.mock('../../src/config/redis', () => ({
+  redis: {
+    publish: jest.fn().mockResolvedValue(1),
+    xadd: jest.fn().mockResolvedValue('1-0'),
+  },
+}));
+
 // ── Import after mocks ────────────────────────────────────────────────────────
 import { processEvent, EVENT_HANDLERS } from '../../src/indexer/StellarIndexer';
 import type { RawStellarEvent } from '../../src/indexer/StellarIndexer';
+import { redis } from '../../src/config/redis';
+import {
+  INDEXED_EVENTS_CHANNEL,
+  INDEXED_EVENTS_STREAM,
+} from '../../src/indexer/indexedEventPublisher';
 
 // ── Helper ────────────────────────────────────────────────────────────────────
 
@@ -61,6 +73,8 @@ describe('processEvent routing', () => {
       mocks[key] = jest.fn().mockResolvedValue(undefined);
       EVENT_HANDLERS[key] = mocks[key];
     }
+    jest.mocked(redis.publish).mockClear().mockResolvedValue(1);
+    jest.mocked(redis.xadd).mockClear().mockResolvedValue('1-0');
     jest.spyOn(console, 'warn').mockImplementation(() => {});
   });
 
@@ -110,5 +124,28 @@ describe('processEvent routing', () => {
     for (const mock of Object.values(mocks)) {
       expect(mock).not.toHaveBeenCalled();
     }
+  });
+
+  it('publishes the full event to Pub/Sub and appends it to the Redis Stream', async () => {
+    const e = makeEvent('market_created');
+    await processEvent(e);
+
+    const serializedEvent = JSON.stringify(e);
+    expect(redis.publish).toHaveBeenCalledWith(INDEXED_EVENTS_CHANNEL, serializedEvent);
+    expect(redis.xadd).toHaveBeenCalledWith(INDEXED_EVENTS_STREAM, '*', 'event', serializedEvent);
+  });
+
+  it('still appends to the Redis Stream when Pub/Sub publishing fails', async () => {
+    const e = makeEvent('market_created');
+    jest.mocked(redis.publish).mockRejectedValueOnce(new Error('Pub/Sub unavailable'));
+
+    await expect(processEvent(e)).resolves.toBeUndefined();
+
+    expect(redis.xadd).toHaveBeenCalledWith(
+      INDEXED_EVENTS_STREAM,
+      '*',
+      'event',
+      JSON.stringify(e),
+    );
   });
 });
