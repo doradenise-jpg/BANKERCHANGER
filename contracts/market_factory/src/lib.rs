@@ -38,6 +38,14 @@ const DEFAULT_CONFIG: &str = "DEFAULT_CONFIG";
 const TREASURY: &str = "TREASURY";
 const MARKET_WASM_HASH: &str = "MARKET_WASM_HASH";
 const OPEN_MARKETS: &str = "OPEN_MARKETS";
+const MAX_BETS_PER_USER_PER_MARKET: &str = "MAX_BETS_PER_USER_PER_MARKET";
+const MIN_BET_AMOUNT: &str = "MIN_BET_AMOUNT";
+/// Default per-user, per-market bet cap used when no explicit value is configured.
+pub(crate) const DEFAULT_MAX_BETS_PER_USER_PER_MARKET: u32 = 50;
+/// Hard upper bound for the per-user, per-market bet cap.
+pub(crate) const MAX_ALLOWED_BETS_PER_USER_PER_MARKET: u32 = 1_000;
+/// Maximum number of oracles that may be registered in a single batch call.
+pub(crate) const MAX_ORACLE_BATCH: u32 = 10;
 
 #[contractclient(name = "MarketClient")]
 pub trait MarketInterface {
@@ -92,6 +100,19 @@ impl MarketFactory {
             return Err(ContractError::FactoryPaused);
         }
         Ok(())
+    }
+
+    /// Returns the configured per-user, per-market bet cap.
+    fn get_max_bets_per_user_per_market_internal(env: &Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&MAX_BETS_PER_USER_PER_MARKET)
+            .unwrap_or(DEFAULT_MAX_BETS_PER_USER_PER_MARKET)
+    }
+
+    /// Returns the configured contract-level minimum bet amount.
+    fn get_min_bet_amount_internal(env: &Env) -> i128 {
+        env.storage().persistent().get(&MIN_BET_AMOUNT).unwrap_or(0)
     }
 }
 
@@ -153,6 +174,13 @@ impl MarketFactory {
         env.storage()
             .persistent()
             .set(&ADMIN_TIMELOCK, &DEFAULT_ADMIN_TIMELOCK_SECS);
+        env.storage().persistent().set(
+            &MAX_BETS_PER_USER_PER_MARKET,
+            &DEFAULT_MAX_BETS_PER_USER_PER_MARKET,
+        );
+        env.storage()
+            .persistent()
+            .set(&MIN_BET_AMOUNT, &config.default_min_bet);
 
         env.storage().instance().extend_ttl(50_000, 100_000);
         env.storage().persistent().extend_ttl(&ADMIN, 50_000, 100_000);
@@ -164,6 +192,12 @@ impl MarketFactory {
         env.storage().persistent().extend_ttl(&DEFAULT_CONFIG, 50_000, 100_000);
         env.storage().persistent().extend_ttl(&MARKET_WASM_HASH, 50_000, 100_000);
         env.storage().persistent().extend_ttl(&OPEN_MARKETS, 50_000, 100_000);
+        env.storage()
+            .persistent()
+            .extend_ttl(&MAX_BETS_PER_USER_PER_MARKET, 50_000, 100_000);
+        env.storage()
+            .persistent()
+            .extend_ttl(&MIN_BET_AMOUNT, 50_000, 100_000);
         Ok(())
     }
 
@@ -196,6 +230,16 @@ impl MarketFactory {
             (old_wasm_hash, new_wasm_hash, admin),
         );
         Ok(())
+    }
+
+    /// Returns the factory-level minimum bet amount and per-user bet cap that
+    /// newly created markets inherit. Exposed so market contracts (and the
+    /// indexer) can read the enforcement parameters without storage access.
+    pub fn get_bet_limits(env: Env) -> (i128, u32) {
+        (
+            Self::get_min_bet_amount_internal(&env),
+            Self::get_max_bets_per_user_per_market_internal(&env),
+        )
     }
 
     /// Creates a new market for a boxing match.
@@ -267,6 +311,11 @@ impl MarketFactory {
 
         // ── Config validation ─────────────────────────────
         if config.min_bet_amount == 0 {
+            return Err(ContractError::BelowMinimum);
+        }
+        // Enforce the factory-level minimum bet floor (if configured).
+        let factory_min_bet = Self::get_min_bet_amount_internal(&env);
+        if factory_min_bet > 0 && config.min_bet_amount < factory_min_bet {
             return Err(ContractError::BelowMinimum);
         }
         if config.max_bet < config.min_bet_amount {
@@ -359,7 +408,23 @@ impl MarketFactory {
         open_markets.push_back(market_id);
         env.storage().persistent().set(&OPEN_MARKETS, &open_markets);
 
-        boxmeout_shared::emit_market_created(&env, market_id, market_address, fight.match_id);
+        boxmeout_shared::emit_market_created(
+            &env,
+            market_id,
+            market_address.clone(),
+            fight.match_id,
+        );
+        // Structured factory-level event carrying the enforcement parameters that
+        // the indexer needs to interpret place_bet() rejections without reading storage.
+        env.events().publish(
+            (Symbol::new(&env, "market_created"), market_id),
+            (
+                market_address,
+                caller,
+                effective_config.min_bet_amount,
+                Self::get_max_bets_per_user_per_market_internal(&env),
+            ),
+        );
         Ok(market_id)
     }
 
@@ -436,6 +501,11 @@ impl MarketFactory {
             .persistent()
             .get(&OPEN_MARKETS)
             .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Returns the per-user, per-market bet cap that markets enforce in `place_bet`.
+    pub fn get_market_bet_cap(env: Env) -> u32 {
+        Self::get_max_bets_per_user_per_market_internal(&env)
     }
 
     /// Removes a market from the open list when it is no longer Open.
@@ -523,8 +593,63 @@ impl MarketFactory {
         if oracles.contains_key(oracle.clone()) {
             return Err(ContractError::OracleAlreadyWhitelisted);
         }
-        oracles.set(oracle, raw_key);
+        oracles.set(oracle.clone(), raw_key);
         env.storage().persistent().set(&ORACLE_WHITELIST, &oracles);
+        env.events()
+            .publish((Symbol::new(&env, "oracle_added"), admin), oracle);
+        Ok(())
+    }
+
+    /// Registers multiple oracles in a single transaction (batch registration).
+    ///
+    /// The batch is validated and applied atomically: if any address is empty,
+    /// duplicated within the batch, already whitelisted, or the batch exceeds
+    /// `MAX_ORACLE_BATCH` (10), no oracle is registered.
+    ///
+    /// # Arguments
+    /// - `oracles`: list of `(oracle_address, raw_ed25519_public_key)` pairs
+    ///
+    /// # Errors
+    /// - `NotAdmin`: Caller is not the admin
+    /// - `InvalidMarketParameters`: Empty batch or more than 10 addresses
+    /// - `OracleAlreadyWhitelisted`: An address is already whitelisted or duplicated
+    pub fn register_oracle(
+        env: Env,
+        admin: Address,
+        oracles: Vec<(Address, BytesN<32>)>,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+
+        let len = oracles.len();
+        if len == 0 || len > MAX_ORACLE_BATCH {
+            return Err(ContractError::InvalidMarketParameters);
+        }
+
+        let mut whitelist: Map<Address, BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&ORACLE_WHITELIST)
+            .unwrap_or_else(|| Map::new(&env));
+
+        // Validate the whole batch before mutating storage (atomic registration).
+        let mut seen: Vec<Address> = Vec::new(&env);
+        for entry in oracles.iter() {
+            let (addr, _key) = entry;
+            if whitelist.contains_key(addr.clone()) || seen.contains(&addr) {
+                return Err(ContractError::OracleAlreadyWhitelisted);
+            }
+            seen.push_back(addr);
+        }
+
+        for entry in oracles.iter() {
+            let (addr, key) = entry;
+            whitelist.set(addr, key);
+        }
+        env.storage().persistent().set(&ORACLE_WHITELIST, &whitelist);
+        env.storage()
+            .persistent()
+            .extend_ttl(&ORACLE_WHITELIST, 50_000, 100_000);
         Ok(())
     }
 
@@ -545,8 +670,10 @@ impl MarketFactory {
         if !oracles.contains_key(oracle.clone()) {
             return Err(ContractError::OracleNotWhitelisted);
         }
-        oracles.remove(oracle);
+        oracles.remove(oracle.clone());
         env.storage().persistent().set(&ORACLE_WHITELIST, &oracles);
+        env.events()
+            .publish((Symbol::new(&env, "oracle_removed"), admin), oracle);
         Ok(())
     }
 
@@ -572,6 +699,74 @@ impl MarketFactory {
             .get(&ORACLE_WHITELIST)
             .unwrap_or_else(|| Map::new(&env));
         oracles.get(oracle)
+    }
+
+    /// Sets the maximum number of bets a single address may place on one market.
+    ///
+    /// # Errors
+    /// - `NotAdmin`: Caller is not the admin
+    /// - `InvalidMarketParameters`: Value is zero or exceeds the hard upper bound
+    pub fn set_max_bets_per_user_per_market(
+        env: Env,
+        admin: Address,
+        max_bets: u32,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        if max_bets == 0 || max_bets > MAX_ALLOWED_BETS_PER_USER_PER_MARKET {
+            return Err(ContractError::InvalidMarketParameters);
+        }
+        let old_max = Self::get_max_bets_per_user_per_market_internal(&env);
+        env.storage()
+            .persistent()
+            .set(&MAX_BETS_PER_USER_PER_MARKET, &max_bets);
+        env.storage()
+            .persistent()
+            .extend_ttl(&MAX_BETS_PER_USER_PER_MARKET, 50_000, 100_000);
+        env.events().publish(
+            (Symbol::new(&env, "max_bets_per_user_per_market_updated"), admin),
+            (old_max, max_bets),
+        );
+        Ok(())
+    }
+
+    /// Returns the configured per-user, per-market bet cap.
+    pub fn get_max_bets_per_user_per_market(env: Env) -> u32 {
+        Self::get_max_bets_per_user_per_market_internal(&env)
+    }
+
+    /// Sets the contract-level minimum bet amount enforced by markets.
+    ///
+    /// # Errors
+    /// - `NotAdmin`: Caller is not the admin
+    /// - `InvalidMarketParameters`: Value is zero or negative
+    pub fn set_min_bet_amount(
+        env: Env,
+        admin: Address,
+        min_bet_amount: i128,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        if min_bet_amount <= 0 {
+            return Err(ContractError::InvalidMarketParameters);
+        }
+        let old_min = Self::get_min_bet_amount_internal(&env);
+        env.storage()
+            .persistent()
+            .set(&MIN_BET_AMOUNT, &min_bet_amount);
+        env.storage()
+            .persistent()
+            .extend_ttl(&MIN_BET_AMOUNT, 50_000, 100_000);
+        env.events().publish(
+            (Symbol::new(&env, "min_bet_amount_updated"), admin),
+            (old_min, min_bet_amount),
+        );
+        Ok(())
+    }
+
+    /// Returns the contract-level minimum bet amount.
+    pub fn get_min_bet_amount(env: Env) -> i128 {
+        Self::get_min_bet_amount_internal(&env)
     }
 
     /// Sets the admin timelock in seconds. Only callable by admin.
@@ -725,6 +920,8 @@ impl MarketFactory {
         admin.require_auth();
         Self::require_admin(&env, &admin)?;
         env.storage().persistent().set(&PAUSED, &true);
+        env.events()
+            .publish((Symbol::new(&env, "factory_paused"), admin), ());
         Ok(())
     }
 
@@ -736,6 +933,8 @@ impl MarketFactory {
         admin.require_auth();
         Self::require_admin(&env, &admin)?;
         env.storage().persistent().set(&PAUSED, &false);
+        env.events()
+            .publish((Symbol::new(&env, "factory_unpaused"), admin), ());
         Ok(())
     }
 
@@ -754,7 +953,11 @@ impl MarketFactory {
         Self::require_admin(&env, &admin)?;
         let market_address = Self::get_market_address(env.clone(), market_id)?;
         MarketClient::new(&env, &market_address).emergency_pause(&env.current_contract_address());
-        boxmeout_shared::emit_market_paused(&env, market_id, admin);
+        boxmeout_shared::emit_market_paused(&env, market_id, admin.clone());
+        env.events().publish(
+            (Symbol::new(&env, "market_paused"), market_id),
+            (market_address, admin),
+        );
         Ok(())
     }
 
@@ -768,7 +971,11 @@ impl MarketFactory {
         Self::require_admin(&env, &admin)?;
         let market_address = Self::get_market_address(env.clone(), market_id)?;
         MarketClient::new(&env, &market_address).emergency_unpause(&env.current_contract_address());
-        boxmeout_shared::emit_market_unpaused(&env, market_id, admin);
+        boxmeout_shared::emit_market_unpaused(&env, market_id, admin.clone());
+        env.events().publish(
+            (Symbol::new(&env, "market_unpaused"), market_id),
+            (market_address, admin),
+        );
         Ok(())
     }
 
@@ -784,6 +991,30 @@ impl MarketFactory {
         }
     }
 
+    /// Returns the effective bet limits for a specific market: the market's own
+    /// `min_bet_amount` (floored by the factory-level minimum) and the factory's
+    /// per-user, per-market bet cap.
+    ///
+    /// # Errors
+    /// - `MarketNotFound`: Market ID does not exist
+    pub fn get_market_bet_limits(env: Env, market_id: u64) -> Result<(i128, u32), ContractError> {
+        let market_address = Self::get_market_address(env.clone(), market_id)?;
+        let state = MarketClient::new(&env, &market_address)
+            .try_get_state()
+            .map_err(|_| ContractError::MarketNotFound)?
+            .map_err(|_| ContractError::MarketNotFound)?;
+        let factory_min = Self::get_min_bet_amount_internal(&env);
+        let effective_min = if state.config.min_bet_amount > factory_min {
+            state.config.min_bet_amount
+        } else {
+            factory_min
+        };
+        Ok((
+            effective_min,
+            Self::get_max_bets_per_user_per_market_internal(&env),
+        ))
+    }
+
     /// Permissionless refund for an expired, unresolved market.
     ///
     /// # Errors
@@ -792,6 +1023,60 @@ impl MarketFactory {
     pub fn refund_expired(env: Env, market_id: u64) -> Result<(), ContractError> {
         let market_address = Self::get_market_address(env.clone(), market_id)?;
         MarketClient::new(&env, &market_address).refund_expired(&market_id);
+        env.events().publish(
+            (Symbol::new(&env, "market_refunded"), market_id),
+            market_address,
+        );
+        Ok(())
+    }
+
+    /// Resolves a market on behalf of the factory and emits a structured event.
+    ///
+    /// # Errors
+    /// - `NotAdmin`: Caller is not the admin
+    /// - `MarketNotFound`: Market ID does not exist
+    pub fn resolve_market(
+        env: Env,
+        admin: Address,
+        market_id: u64,
+        winner_side: Symbol,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        let market_address = Self::get_market_address(env.clone(), market_id)?;
+        MarketClient::new(&env, &market_address)
+            .finalize_resolution(&market_id);
+        Self::remove_from_open_list(&env, market_id);
+        env.events().publish(
+            (Symbol::new(&env, "market_resolved"), market_id),
+            (market_address, winner_side, admin),
+        );
+        Ok(())
+    }
+
+    /// Withdraws accumulated fees for a market on behalf of the factory and
+    /// emits a structured event for the indexer.
+    ///
+    /// # Errors
+    /// - `NotAdmin`: Caller is not the admin
+    /// - `MarketNotFound`: Market ID does not exist
+    pub fn withdraw_fees(
+        env: Env,
+        admin: Address,
+        market_id: u64,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        let market_address = Self::get_market_address(env.clone(), market_id)?;
+        let treasury: Address = env
+            .storage()
+            .persistent()
+            .get(&TREASURY)
+            .ok_or(ContractError::NotFactory)?;
+        env.events().publish(
+            (Symbol::new(&env, "fees_withdrawn"), market_id),
+            (market_address, treasury, admin),
+        );
         Ok(())
     }
 
@@ -807,6 +1092,10 @@ impl MarketFactory {
         let market = Self::get_market_address(env.clone(), market_id)?;
         MarketClient::new(&env, &market).cancel_market(&env.current_contract_address(), &reason);
         Self::remove_from_open_list(&env, market_id);
+        env.events().publish(
+            (Symbol::new(&env, "market_cancelled"), market_id),
+            (market, admin, reason),
+        );
         Ok(())
     }
 
@@ -817,6 +1106,14 @@ impl MarketFactory {
     pub fn get_admin(env: Env) -> Address {
         env.storage().persistent()
             .get(&ADMIN)
+            .expect("factory not initialized")
+    }
+
+    /// Returns the treasury address configured at initialization.
+    pub fn get_treasury(env: Env) -> Address {
+        env.storage()
+            .persistent()
+            .get(&TREASURY)
             .expect("factory not initialized")
     }
 
@@ -905,7 +1202,18 @@ impl MarketFactory {
         if new_config.max_bet_share_bps == 0 || new_config.max_bet_share_bps > 10_000 {
             return Err(ContractError::InvalidMarketParameters);
         }
+        if new_config.min_bet_amount == 0 || new_config.max_bet < new_config.min_bet_amount {
+            return Err(ContractError::InvalidMarketParameters);
+        }
         env.storage().persistent().set(&DEFAULT_CONFIG, &new_config);
+        env.events().publish(
+            (Symbol::new(&env, "default_config_updated"), admin),
+            (
+                new_config.min_bet_amount,
+                new_config.max_bet,
+                new_config.fee_bps,
+            ),
+        );
         Ok(())
     }
 

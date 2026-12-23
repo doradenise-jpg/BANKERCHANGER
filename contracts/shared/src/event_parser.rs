@@ -64,6 +64,17 @@ pub struct MarketCreatedEvent {
     pub match_id: String,
 }
 
+/// Parsed representation of a `fees_withdrawn` on-chain event.
+///
+/// Topics: `(Symbol("fees_withdrawn"), market_id: u64)`
+/// Data:   `(recipient: Address, amount: i128)`
+#[derive(Clone, Debug)]
+pub struct FeesWithdrawnEvent {
+    pub market_id: u64,
+    pub recipient: Address,
+    pub amount: i128,
+}
+
 #[derive(Clone, Debug)]
 pub struct MarketLockedEvent {
     pub market_id: u64,
@@ -279,6 +290,24 @@ pub fn parse_market_cancelled_event(
     })
 }
 
+/// Parses a raw `fees_withdrawn` event.
+///
+/// Topics: `(Symbol("fees_withdrawn"), market_id: u64)`
+/// Data:   `(recipient: Address, amount: i128)`
+pub fn parse_fees_withdrawn_event(
+    env: &Env,
+    topics: &Vec<Val>,
+    data: &Val,
+) -> Result<FeesWithdrawnEvent, ParseError> {
+    let market_id: u64 = get_topic(env, topics, 1)?;
+    let (recipient, amount): (Address, i128) = decode_data(env, data)?;
+    Ok(FeesWithdrawnEvent {
+        market_id,
+        recipient,
+        amount,
+    })
+}
+
 /// Parses a raw `market_disputed` event.
 ///
 /// Topics: `(Symbol("market_disputed"), market_id: u64)`
@@ -460,6 +489,20 @@ mod tests {
         assert_eq!(parsed.cancelled_by, canceller);
         assert_eq!(parsed.reason, s(&env, "postponed"));
         assert_eq!(parsed.cancelled_at, 1234);
+    }
+
+    #[test]
+    fn test_parse_fees_withdrawn_event() {
+        let (env, id) = setup();
+        let recipient = addr(&env);
+        env.as_contract(&id, || {
+            emit_fees_withdrawn(&env, 9, recipient.clone(), 1_250_000);
+        });
+        let ev = last_event!(env);
+        let parsed = parse_fees_withdrawn_event(&env, &ev.0, &ev.1).unwrap();
+        assert_eq!(parsed.market_id, 9);
+        assert_eq!(parsed.recipient, recipient);
+        assert_eq!(parsed.amount, 1_250_000);
     }
 
     #[test]

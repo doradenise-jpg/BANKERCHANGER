@@ -50,6 +50,11 @@ export const KNOWN_EVENT_TYPES = new Set([
   "market_created",
   "bet_placed",
   "market_resolved",
+  "market_cancelled",
+  "fees_withdrawn",
+  "market_locked",
+  "winnings_claimed",
+  "refund_claimed",
   "liquidity_added",
   "liquidity_removed",
 ]);
@@ -438,6 +443,11 @@ export async function handleEvent(event: ProcessedEvent): Promise<void> {
       break;
     }
     case "market_resolved":
+    case "market_cancelled":
+    case "fees_withdrawn":
+    case "market_locked":
+    case "winnings_claimed":
+    case "refund_claimed":
     case "liquidity_added":
     case "liquidity_removed":
       break;
