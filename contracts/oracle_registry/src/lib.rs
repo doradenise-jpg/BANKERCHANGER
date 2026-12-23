@@ -14,13 +14,15 @@ pub enum Error {
     OracleNotFound = 2,
     OracleAlreadyRemoved = 3,
     OracleAlreadyRegistered = 4,
-    OracleNotRegistered = 5,
-    InvalidSignature = 6,
+    EmptyBatch = 5,
+    BatchTooLarge = 6,
+    DuplicateInBatch = 7,
 }
 
 const ADMIN: Symbol = Symbol::short("ADMIN");
 const ORACLE_WHITELIST: Symbol = Symbol::short("WHITELIST");
 const REMOVALS: Symbol = Symbol::short("REMOVALS");
+const MAX_BATCH_SIZE: u32 = 10;
 
 #[contract]
 pub struct OracleRegistry;
@@ -41,28 +43,59 @@ impl OracleRegistry {
     }
 
     pub fn add_oracle(env: Env, oracle: Address) -> Result<(), Error> {
+        let mut batch = Vec::new(&env);
+        batch.push_back(oracle);
+        Self::register_oracle(env, batch)
+    }
+
+    pub fn register_oracle(env: Env, oracles: Vec<Address>) -> Result<(), Error> {
         let admin: Address = env.storage().instance().get(&ADMIN).unwrap();
         admin.require_auth();
+
+        let len = oracles.len();
+        if len == 0 {
+            return Err(Error::EmptyBatch);
+        }
+        if len > MAX_BATCH_SIZE {
+            return Err(Error::BatchTooLarge);
+        }
 
         let removals: Vec<Address> = env
             .storage()
             .instance()
             .get(&REMOVALS)
             .unwrap_or(Vec::new(&env));
-        if removals.contains(&oracle) {
-            return Err(Error::OracleAlreadyRemoved);
-        }
-
         let mut whitelist: Vec<Address> = env
             .storage()
             .instance()
             .get(&ORACLE_WHITELIST)
             .unwrap_or(Vec::new(&env));
-        if whitelist.contains(&oracle) {
-            return Err(Error::OracleAlreadyRegistered);
+
+        // Validate the whole batch before mutating storage so the operation is atomic.
+        for i in 0..len {
+            let oracle = oracles.get(i).unwrap();
+            if removals.contains(&oracle) {
+                return Err(Error::OracleAlreadyRemoved);
+            }
+            if whitelist.contains(&oracle) {
+                return Err(Error::OracleAlreadyRegistered);
+            }
+            for j in (i + 1)..len {
+                if oracles.get(j).unwrap() == oracle {
+                    return Err(Error::DuplicateInBatch);
+                }
+            }
         }
-        whitelist.push_back(oracle.clone());
+
+        for i in 0..len {
+            whitelist.push_back(oracles.get(i).unwrap());
+        }
         env.storage().instance().set(&ORACLE_WHITELIST, &whitelist);
+
+        env.events().publish(
+            (Symbol::short("OracleBatchAdded"), admin),
+            (len, oracles),
+        );
         Ok(())
     }
 

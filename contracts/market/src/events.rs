@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, Address, Env};
+use soroban_sdk::{contracttype, Address, Env, Symbol};
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -41,6 +41,24 @@ pub struct WinningsClaimed {
     pub market_id: u64,
     pub claimer: Address,
     pub amount: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MarketCancelled {
+    pub market_id: u64,
+    pub actor: Address,
+    pub reason: Symbol,
+    pub timestamp: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeesWithdrawn {
+    pub market_id: u64,
+    pub actor: Address,
+    pub amount: i128,
+    pub timestamp: u64,
 }
 
 pub fn emit_market_created(env: &Env, market_id: u64, creator: Address, scheduled_at: u64) {
@@ -109,58 +127,37 @@ pub fn emit_winnings_claimed(env: &Env, market_id: u64, claimer: Address, amount
     );
 }
 
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MarketCancelled {
-    pub market_id: u64,
-    pub caller: Address,
-    pub reason: u32,
-    pub timestamp: u64,
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LockTimeUpdated {
-    pub market_id: u64,
-    pub old_lock_before_secs: u64,
-    pub new_lock_before_secs: u64,
-    pub updated_by: Address,
-    pub timestamp: u64,
-}
-
 pub fn emit_market_cancelled(
     env: &Env,
     market_id: u64,
-    caller: Address,
-    reason: u32,
+    actor: Address,
+    reason: Symbol,
     timestamp: u64,
 ) {
     env.events().publish(
-        ("market_cancelled",),
+        (Symbol::new(env, "market_cancelled"), market_id),
         MarketCancelled {
             market_id,
-            caller,
+            actor,
             reason,
             timestamp,
         },
     );
 }
 
-pub fn emit_lock_time_updated(
+pub fn emit_fees_withdrawn(
     env: &Env,
     market_id: u64,
-    old_lock_before_secs: u64,
-    new_lock_before_secs: u64,
-    updated_by: Address,
+    actor: Address,
+    amount: i128,
     timestamp: u64,
 ) {
     env.events().publish(
-        ("lock_time_updated",),
-        LockTimeUpdated {
+        (Symbol::new(env, "fees_withdrawn"), market_id),
+        FeesWithdrawn {
             market_id,
-            old_lock_before_secs,
-            new_lock_before_secs,
-            updated_by,
+            actor,
+            amount,
             timestamp,
         },
     );
