@@ -1652,11 +1652,27 @@ impl Market {
     // CANCEL MARKET
     // =========================================================================
     /// Cancels an open or locked market and refunds its bettors in the same transaction.
+    ///
+    /// Used when a fight is cancelled or postponed and the market can no longer
+    /// be settled. All staked XLM is returned to the original bettors immediately
+    /// (each bet is marked claimed so `claim_refund` cannot double-pay).
+    ///
+    /// # Errors
+    /// - `Unauthorized`: Caller is neither the factory nor the factory admin
+    /// - `InvalidMarketStatus`: Market is not Open or Locked
+    /// - `MarketPaused`: Contract-level emergency pause is active
+    /// - `ReentrancyGuard`: A claim/refund transfer is already in flight
+    ///
+    /// # Security (CEI)
+    /// 1. CHECKS: require_auth, pause guard, reentrancy guard, admin auth, status
+    /// 2. EFFECTS: status -> Cancelled, CLAIMING lock set, bets marked claimed
+    /// 3. INTERACTIONS: refund transfers, factory notification, event emission
     pub fn cancel_market(
         env: Env,
         caller: Address,
         reason: String,
     ) -> Result<(), ContractError> {
+        // ── CHECKS ────────────────────────────────────────────────────────────
         caller.require_auth();
         Self::require_not_paused(&env)?;
         Self::require_not_claiming(&env)?;
@@ -1675,9 +1691,15 @@ impl Market {
             return Err(ContractError::InvalidMarketStatus);
         }
 
+        // ── EFFECTS ───────────────────────────────────────────────────────────
         state.status = MarketStatus::Cancelled;
         env.storage().instance().set(&CLAIMING, &true);
         Self::save_state(&env, &state);
+
+        // ── INTERACTIONS ──────────────────────────────────────────────────────
+        // Refunds every unclaimed bet and marks it claimed. If this fails the
+        // whole invocation reverts, so the market is never left Cancelled
+        // without its bettors being made whole.
         Self::refund_all_bettors(&env)?;
         env.storage().instance().set(&CLAIMING, &false);
         Self::extend_market_ttl(&env);
@@ -1704,6 +1726,68 @@ impl Market {
             caller,
             reason,
             env.ledger().timestamp(),
+        );
+        Ok(())
+    }
+
+    // =========================================================================
+    // UPDATE LOCK TIME — admin
+    // =========================================================================
+    /// Adjusts the betting lock window (`lock_before_secs`) for this market.
+    ///
+    /// Oracles and admins may tighten or extend the window before a fight,
+    /// e.g. when a fight card changes. The new window is validated so the
+    /// resulting lock threshold (scheduled_at - lock_before_secs) is never in
+    /// the past and never after the fight's scheduled start.
+    ///
+    /// # Errors
+    /// - `Unauthorized`: Caller is neither the factory nor the factory admin
+    /// - `InvalidMarketStatus`: Market is not Open
+    /// - `InvalidTimeRange`: New window would place the lock threshold in the past
+    ///   or beyond the scheduled fight start
+    /// - `MarketPaused`: Contract-level emergency pause is active
+    pub fn update_lock_time(
+        env: Env,
+        caller: Address,
+        lock_before_secs: u64,
+    ) -> Result<(), ContractError> {
+        // ── CHECKS ────────────────────────────────────────────────────────────
+        caller.require_auth();
+        Self::require_not_paused(&env)?;
+
+        let factory: Address = env
+            .storage()
+            .persistent()
+            .get(&FACTORY)
+            .ok_or(ContractError::NotFactory)?;
+        if caller != factory && caller != FactoryClient::new(&env, &factory).get_admin() {
+            return Err(ContractError::Unauthorized);
+        }
+
+        let mut state = Self::load_state(&env)?;
+        if state.status != MarketStatus::Open {
+            return Err(ContractError::InvalidMarketStatus);
+        }
+
+        // The lock threshold must not be in the past: scheduled_at - lock_before_secs > now.
+        let now = env.ledger().timestamp();
+        if lock_before_secs >= state.fight.scheduled_at {
+            return Err(ContractError::InvalidTimeRange);
+        }
+        let lock_threshold = state.fight.scheduled_at.saturating_sub(lock_before_secs);
+        if lock_threshold <= now {
+            return Err(ContractError::InvalidTimeRange);
+        }
+
+        // ── EFFECTS ───────────────────────────────────────────────────────────
+        state.config.lock_before_secs = lock_before_secs;
+        Self::save_state(&env, &state);
+        Self::extend_market_ttl(&env);
+
+        boxmeout_shared::emit_config_updated(
+            &env,
+            soroban_sdk::String::from_str(&env, "lock_before_secs"),
+            lock_before_secs as i128,
         );
         Ok(())
     }
