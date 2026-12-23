@@ -52,6 +52,14 @@ setDbAdapter(defaultDbAdapter);
 
 const app = express();
 
+const trustedProxyIps = (env.TRUSTED_PROXY_IPS ?? '')
+  .split(',')
+  .map((ip) => ip.trim())
+  .filter(Boolean);
+if (trustedProxyIps.length > 0) {
+  app.set('trust proxy', trustedProxyIps);
+}
+
 // CORS configuration - must be before other middleware
 app.use(createCorsMiddleware());
 
@@ -183,19 +191,38 @@ applySentryRequestHandler(app);
 // Error handler - must be LAST
 app.use(errorMiddleware);
 
-if (require.main === module) {
-  const server = app.listen(env.PORT, () => {
-    logger.info({ port: env.PORT }, "Server running");
-    if (env.NODE_ENV === 'development' || env.ENABLE_SWAGGER) {
-      logger.info({ port: env.PORT }, "Swagger UI available");
-    }
-    startAutoResolutionCron();
-    startAutoLockCron();
-    // Cleanup cron also schedules the monthly archival of settled bets
-    // older than 12 months from `bets` into `bets_archive`.
-    startCleanupCron();
-    startWebhookDeliveryCron();
-  });
+const PORT = env.PORT;
+const server = app.listen(PORT, () => {
+  logger.info(`Server running on port ${PORT}`);
+  if (env.NODE_ENV === 'development' || env.ENABLE_SWAGGER) {
+    logger.info(`Swagger UI available at http://localhost:${PORT}/api/docs`);
+  }
+  startAutoResolutionCron();
+  startAutoLockCron();
+  startCleanupCron();
+});
+
+// Startup health check — catch misconfigured env vars or failed connections early
+(async function startupHealthCheck() {
+  const results: string[] = [];
+  try {
+    await pool.query("SELECT 1");
+    results.push("db: ok");
+  } catch (err) {
+    logger.error({ err }, "Startup health check FAILED — database unreachable");
+    results.push("db: FAILED");
+  }
+  try {
+    await redis.ping();
+    results.push("redis: ok");
+  } catch (err) {
+    logger.error({ err }, "Startup health check FAILED — redis unreachable");
+    results.push("redis: FAILED");
+  }
+  logger.info(`Startup health check — ${results.join(", ")}`);
+})();
+
+initActivityFeed(server, trustedProxyIps);
 
   // Startup health check — catch misconfigured env vars or failed connections early
   void (async () => {

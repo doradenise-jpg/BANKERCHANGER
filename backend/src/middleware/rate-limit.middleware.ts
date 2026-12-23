@@ -2,6 +2,7 @@ import type { Request, Response, NextFunction } from 'express';
 import { redis } from '../services/cache.service';
 import { incrWithExpire } from '../services/redis-lua';
 import { AppError } from '../utils/AppError';
+import { normalizeIp } from '../utils/client-ip';
 
 export interface RateLimitOptions {
   windowMs: number;
@@ -14,10 +15,11 @@ export function rateLimit(opts: RateLimitOptions) {
   const windowSec = Math.ceil(opts.windowMs / 1000);
 
   return async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
-    const requestWithUserId = req as Request & { user?: { id: string }; userId?: string };
-    const id = opts.keyBy === 'userId'
-      ? requestWithUserId.user?.id ?? requestWithUserId.userId ?? req.ip
-      : req.ip;
+    const requestIp = normalizeIp(req.ip) ?? normalizeIp(req.socket.remoteAddress) ?? 'unknown';
+    const id =
+      opts.keyBy === 'userId'
+        ? (req as Request & { user?: { id: string } }).user?.id ?? requestIp
+        : requestIp;
 
     const key = `rl:${opts.keyPrefix ?? req.path}:${id}`;
 

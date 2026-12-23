@@ -6,6 +6,7 @@ import type Redis from 'ioredis';
 import { logger } from '../utils/logger';
 import type { RankUpdate } from '../models/Engagement';
 import { toMarketEventDTO } from '../dto/market.dto';
+import { resolveForwardedIp } from '../utils/client-ip';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -185,15 +186,7 @@ class ClientRateLimiter {
 // ---------------------------------------------------------------------------
 export class ActivityFeed {
   private wss: WebSocketServer;
-  private readonly upgradeServer: Server;
-  private readonly instanceId = randomUUID();
-  private readonly redisPublisher?: Redis;
-  private readonly redisSubscriber?: Redis;
-  private readonly upgradeHandler: (
-    req: IncomingMessage,
-    socket: import('node:stream').Duplex,
-    head: Buffer
-  ) => void;
+  private trustedProxyIps: string[];
   // marketId → set of subscribed sockets
   private subscriptions = new Map<string, Set<WebSocket>>();
   // leaderboardId → set of subscribed sockets
@@ -229,43 +222,9 @@ export class ActivityFeed {
   // ── Metrics ─────────────────────────────────────────────────────────────────
   private connectedClients = 0;
 
-  constructor(server: Server, redisClient?: Redis) {
-    this.upgradeServer = server;
-    this.wss = new WebSocketServer({ noServer: true });
-    this.upgradeHandler = (req, socket, head) => {
-      const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
-      if (pathname !== '/ws' && pathname !== '/') {
-        socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
-        socket.destroy();
-        return;
-      }
-      this.wss.handleUpgrade(req, socket, head, (ws) => {
-        this.wss.emit('connection', ws, req);
-      });
-    };
-    server.on('upgrade', this.upgradeHandler);
-    if (redisClient) {
-      this.redisPublisher = redisClient.duplicate();
-      this.redisSubscriber = redisClient.duplicate();
-      this.redisSubscriber.on('message', (channel, message) => {
-        if (channel === MARKET_EVENTS_CHANNEL) {
-          this.receiveRedisEvent(message);
-        } else if (channel === AMM_MARKET_EVENTS_CHANNEL) {
-          this.receiveAmmRedisEvent(message);
-        }
-      });
-      void this.redisSubscriber
-        .subscribe(MARKET_EVENTS_CHANNEL, AMM_MARKET_EVENTS_CHANNEL)
-        .catch((err) => {
-          logger.error({ err }, 'Failed to subscribe to WebSocket market events');
-        });
-      this.redisPublisher.on('error', (err) => {
-        logger.error({ err }, 'WebSocket Redis publisher error');
-      });
-      this.redisSubscriber.on('error', (err) => {
-        logger.error({ err }, 'WebSocket Redis subscriber error');
-      });
-    }
+  constructor(server: Server, trustedProxyIps: string[] = []) {
+    this.trustedProxyIps = trustedProxyIps;
+    this.wss = new WebSocketServer({ server });
     this.wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
       // ── Connection flooding protection ────────────────────────────────────
       const ip = this._resolveIp(req);
@@ -310,11 +269,11 @@ export class ActivityFeed {
   // ── Private helpers ─────────────────────────────────────────────────────────
 
   private _resolveIp(req: IncomingMessage): string {
-    const forwarded = req.headers['x-forwarded-for'];
-    if (typeof forwarded === 'string') {
-      return forwarded.split(',')[0]!.trim();
-    }
-    return req.socket.remoteAddress ?? 'unknown';
+    return resolveForwardedIp(
+      req.socket.remoteAddress,
+      req.headers['x-forwarded-for'],
+      this.trustedProxyIps,
+    );
   }
 
   private _startHeartbeat(): void {
@@ -548,28 +507,27 @@ export class ActivityFeed {
 
   /** Publish an activity event to all subscribers of the market. */
   publish(event: ActivityEvent): void {
-    if ('marketId' in event && typeof event.marketId === 'string' && event.marketId) {
-      const { marketId } = event;
-      if (event.type !== 'market:resolved' && !this.rateLimiter.allow(marketId)) return;
+    const { marketId } = event as { marketId: string };
+    if (event.type !== 'market:resolved' && !this.rateLimiter.allow(marketId)) return;
 
-      this.dispatchMarketEvent(event);
-      if (this.redisPublisher) {
-        void this.redisPublisher
-          .publish(MARKET_EVENTS_CHANNEL, JSON.stringify({ origin: this.instanceId, event }))
-          .catch((err) =>
-            logger.error({ err, marketId }, 'Failed to publish WebSocket market event')
-          );
+    if (marketId) {
+      const sockets = this.subscriptions.get(marketId);
+      if (!sockets?.size) return;
+
+      // Apply DTO whitelist projection to prevent private fields (user_id,
+      // wallet_address, etc.) from leaking into market-room broadcasts (#659).
+      const safeEvent = toMarketEventDTO(event as ActivityEvent);
+      const payload = JSON.stringify(safeEvent);
+      for (const ws of sockets) {
+        if (ws.readyState === WebSocket.OPEN) ws.send(payload);
       }
       return;
     }
 
-    if (
-      'leaderboardId' in event &&
-      typeof event.leaderboardId === 'string' &&
-      event.leaderboardId
-    ) {
-      const sockets = this.leaderboardSubscriptions.get(event.leaderboardId);
-      if (sockets?.size) {
+    const leaderboardId = (event as { leaderboardId?: string }).leaderboardId;
+    if (leaderboardId) {
+      const sockets = this.leaderboardSubscriptions.get(leaderboardId);
+      if (sockets) {
         const payload = JSON.stringify(event);
         for (const ws of sockets) {
           if (ws.readyState === WebSocket.OPEN) ws.send(payload);
@@ -781,8 +739,8 @@ export class ActivityFeed {
 // Singleton — initialised once in src/index.ts
 let _feed: ActivityFeed | null = null;
 
-export function initActivityFeed(server: Server, redisClient?: Redis): ActivityFeed {
-  _feed = new ActivityFeed(server, redisClient);
+export function initActivityFeed(server: Server, trustedProxyIps: string[] = []): ActivityFeed {
+  _feed = new ActivityFeed(server, trustedProxyIps);
   return _feed;
 }
 
