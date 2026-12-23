@@ -60,6 +60,7 @@ const MINIMUM_RESERVE: &str              = "MINIMUM_RESERVE";               // i
 /// Prevents the treasury from being drained to zero while markets have pending payouts.
 const DEFAULT_MINIMUM_RESERVE: i128      = 1_000_000_000;
 const CONTRACT_METADATA: &str            = "CONTRACT_METADATA";            // ContractMetadata
+const TREASURY_STATE_CACHE: &str         = "TREASURY_STATE_CACHE";         // cached treasury state snapshot
 
 // ── Contract Versioning ──────────────────────────────────────────────────────
 /// Current version of the treasury contract. Bumped on every upgrade.
@@ -387,6 +388,10 @@ impl Treasury {
         fees.set(token.clone(), current - amount);
         env.storage().persistent().set(&ACCUMULATED_FEES, &fees);
 
+        // Invalidate any cached treasury state so get_treasury_state() never
+        // serves a pre-withdrawal balance.
+        env.storage().persistent().remove(&TREASURY_STATE_CACHE);
+
         if token_cap > 0 {
             Self::record_token_withdrawal(&env, &token, bucket, amount);
         }
@@ -436,6 +441,10 @@ impl Treasury {
 
         fees.set(token.clone(), 0);
         env.storage().persistent().set(&ACCUMULATED_FEES, &fees);
+
+        // Invalidate any cached treasury state so get_treasury_state() never
+        // serves a pre-drain balance.
+        env.storage().persistent().remove(&TREASURY_STATE_CACHE);
 
         Self::release_fee_lock(&env);
 
@@ -566,6 +575,20 @@ impl Treasury {
             .get(&ACCUMULATED_FEES)
             .unwrap_or_else(|| Map::new(&env));
         fees.get(token).unwrap_or(0)
+    }
+
+    /// Returns the current treasury state for a token.
+    ///
+    /// Always derived from the authoritative `ACCUMULATED_FEES` storage cell so
+    /// that mutations such as `withdraw_fees()` / `drain_fees()` are reflected
+    /// immediately. The cached snapshot cell is refreshed on every read and is
+    /// never trusted as a source of truth.
+    pub fn get_treasury_state(env: Env, token: Address) -> i128 {
+        let accumulated = Self::get_accumulated_fees(env.clone(), token);
+        env.storage()
+            .persistent()
+            .set(&TREASURY_STATE_CACHE, &accumulated);
+        accumulated
     }
 
     pub fn get_audit_log(env: Env) -> Vec<AuditEntry> {
@@ -812,6 +835,9 @@ impl Treasury {
         env.storage().persistent().extend_ttl(&AUDIT_NEXT_ID, 518_400, 518_400);
         env.storage().persistent().extend_ttl(&MINIMUM_RESERVE, 518_400, 518_400);
         env.storage().persistent().extend_ttl(&CONTRACT_METADATA, 518_400, 518_400);
+        if env.storage().persistent().has(&TREASURY_STATE_CACHE) {
+            env.storage().persistent().extend_ttl(&TREASURY_STATE_CACHE, 518_400, 518_400);
+        }
     }
 
     /// Sets the fee-distribution splits for this treasury.
@@ -1163,6 +1189,21 @@ mod tests {
         let result = client.try_upgrade_contract(&impostor, &new_hash);
         assert!(result.is_err());
         assert!(client.get_contract_metadata().is_none());
+    }
+
+    #[test]
+    fn test_treasury_state_reflects_withdrawal_immediately() {
+        let (env, client, admin, _market, token) = funded_setup(10_000_000, 50_000_000);
+        let dest = Address::generate(&env);
+
+        // Prime the cached state cell.
+        assert_eq!(client.get_treasury_state(&token), 50_000_000i128);
+
+        client.withdraw_fees(&admin, &token, &10_000_000i128, &dest);
+
+        // Must reflect the reduced balance without waiting for another deposit.
+        assert_eq!(client.get_treasury_state(&token), 40_000_000i128);
+        assert_eq!(client.get_accumulated_fees(&token), 40_000_000i128);
     }
 
     #[test]

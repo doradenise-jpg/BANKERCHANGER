@@ -19,6 +19,10 @@ pub const TOPIC_MARKET_LOCKED: &str = "market_locked";
 pub const TOPIC_MARKET_RESOLVED: &str = "market_resolved";
 /// Topic symbol for `bet_placed` events.
 pub const TOPIC_BET_PLACED: &str = "bet_placed";
+/// Topic symbol for `market_cancelled` events.
+pub const TOPIC_MARKET_CANCELLED: &str = "market_cancelled";
+/// Topic symbol for `fees_withdrawn` events.
+pub const TOPIC_FEES_WITHDRAWN: &str = "fees_withdrawn";
 
 // ─── Typed Event Data ────────────────────────────────────────────────────────
 
@@ -44,6 +48,31 @@ pub struct BetPlacedEvent {
 pub struct MarketResolvedEvent {
     pub outcome: Outcome,
     pub oracle_address: Address,
+}
+
+/// Data payload for the `market_cancelled` event.
+///
+/// Mirrors the shape emitted by the market contract so the indexer can process
+/// cancellations without reading storage directly.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MarketCancelledEvent {
+    pub market_id: u64,
+    pub cancelled_by: Address,
+    pub reason: String,
+    pub cancelled_at: u64,
+}
+
+/// Data payload for the `fees_withdrawn` event.
+///
+/// Mirrors the shape emitted by the factory/treasury contracts when an admin
+/// withdraws accumulated fees.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeesWithdrawnEvent {
+    pub token: Address,
+    pub amount: i128,
+    pub destination: Address,
 }
 
 /// Emits a `market_created` event when a new market is deployed.
@@ -165,7 +194,7 @@ pub struct MarketCancelled {
 /// Emits a `market_cancelled` event when a market is cancelled.
 ///
 /// Topics: `(Symbol("market_cancelled"), market_id)`
-/// Data:   `(cancelled_by: Address, reason: String, cancelled_at: u64)`
+/// Data:   `MarketCancelledEvent { market_id, cancelled_by, reason, cancelled_at }`
 pub fn emit_market_cancelled(
     env: &Env,
     market_id: u64,
@@ -173,8 +202,16 @@ pub fn emit_market_cancelled(
     reason: String,
     cancelled_at: u64,
 ) {
-    let topics = (Symbol::new(env, "market_cancelled"), market_id);
-    env.events().publish(topics, (cancelled_by, reason, cancelled_at));
+    let topics = (Symbol::new(env, TOPIC_MARKET_CANCELLED), market_id);
+    env.events().publish(
+        topics,
+        MarketCancelledEvent {
+            market_id,
+            cancelled_by,
+            reason,
+            cancelled_at,
+        },
+    );
 }
 
 /// Emits a `market_paused` event when a specific market is paused.
@@ -293,6 +330,25 @@ pub fn emit_fee_deposited(env: &Env, market: Address, token: Address, amount: i1
 pub fn emit_fee_withdrawn(env: &Env, token: Address, amount: i128, destination: Address) {
     let topics = (Symbol::new(env, "fee_withdrawn"),);
     env.events().publish(topics, (token, amount, destination));
+}
+
+/// Emits a `fees_withdrawn` event when the admin withdraws accumulated fees.
+///
+/// This is the structured counterpart to [`emit_fee_withdrawn`], carrying a
+/// typed [`FeesWithdrawnEvent`] payload for indexer consumption.
+///
+/// Topics: `(Symbol("fees_withdrawn"),)`
+/// Data:   `FeesWithdrawnEvent { token, amount, destination }`
+pub fn emit_fees_withdrawn(env: &Env, token: Address, amount: i128, destination: Address) {
+    let topics = (Symbol::new(env, TOPIC_FEES_WITHDRAWN),);
+    env.events().publish(
+        topics,
+        FeesWithdrawnEvent {
+            token,
+            amount,
+            destination,
+        },
+    );
 }
 
 /// Emits an `emergency_drain` event when the admin drains all fees for a token.
@@ -898,6 +954,81 @@ mod tests {
         });
 
         sole_event!(env, &id);
+    }
+
+    #[test]
+    fn test_market_cancelled_topic_and_payload() {
+        use soroban_sdk::{FromVal, Symbol};
+
+        let (env, id) = env();
+        let cancelled_by = addr(&env);
+        let reason = str(&env, "fight_postponed");
+        env.as_contract(&id, || {
+            emit_market_cancelled(&env, 7, cancelled_by.clone(), reason.clone(), 1234);
+        });
+
+        let all = env.events().all();
+        let (_, topics, data) = all
+            .iter()
+            .find(|(addr, _, _)| addr == &id)
+            .expect("market_cancelled event not emitted");
+
+        assert_eq!(topics.len(), 2);
+        let topic0 = Symbol::from_val(&env, &topics.get(0).unwrap());
+        assert_eq!(topic0, Symbol::new(&env, TOPIC_MARKET_CANCELLED));
+        let topic1 = u64::from_val(&env, &topics.get(1).unwrap());
+        assert_eq!(topic1, 7);
+
+        let payload = MarketCancelledEvent::from_val(&env, &data);
+        assert_eq!(payload.market_id, 7);
+        assert_eq!(payload.cancelled_by, cancelled_by);
+        assert_eq!(payload.reason, reason);
+        assert_eq!(payload.cancelled_at, 1234);
+
+        let count = all.iter().filter(|(addr, _, _)| addr == &id).count();
+        assert_eq!(count, 1, "expected exactly one market_cancelled event");
+    }
+
+    #[test]
+    fn test_emit_fees_withdrawn() {
+        let (env, id) = env();
+        let token = addr(&env);
+        let dest = addr(&env);
+        env.as_contract(&id, || {
+            emit_fees_withdrawn(&env, token.clone(), 1_000_000, dest.clone());
+        });
+
+        sole_event!(env, &id);
+    }
+
+    #[test]
+    fn test_fees_withdrawn_topic_and_payload() {
+        use soroban_sdk::{FromVal, Symbol};
+
+        let (env, id) = env();
+        let token = addr(&env);
+        let dest = addr(&env);
+        env.as_contract(&id, || {
+            emit_fees_withdrawn(&env, token.clone(), 1_000_000, dest.clone());
+        });
+
+        let all = env.events().all();
+        let (_, topics, data) = all
+            .iter()
+            .find(|(addr, _, _)| addr == &id)
+            .expect("fees_withdrawn event not emitted");
+
+        assert_eq!(topics.len(), 1);
+        let topic0 = Symbol::from_val(&env, &topics.get(0).unwrap());
+        assert_eq!(topic0, Symbol::new(&env, TOPIC_FEES_WITHDRAWN));
+
+        let payload = FeesWithdrawnEvent::from_val(&env, &data);
+        assert_eq!(payload.token, token);
+        assert_eq!(payload.amount, 1_000_000);
+        assert_eq!(payload.destination, dest);
+
+        let count = all.iter().filter(|(addr, _, _)| addr == &id).count();
+        assert_eq!(count, 1, "expected exactly one fees_withdrawn event");
     }
 
     #[test]

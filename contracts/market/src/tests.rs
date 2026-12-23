@@ -10533,4 +10533,421 @@ mod cancellation_and_state_tests {
             Err(Ok(ContractError::NoBetsFound)),
         );
     }
+
+    /// End-to-end integration test for the full bet-to-claim lifecycle:
+    /// initialize -> create market -> place bets on both sides -> resolve -> claim.
+    #[test]
+    fn full_bet_to_claim_lifecycle_end_to_end() {
+        let env = Env::default();
+        let (client, _factory, _admin, token, _fight, _config) = setup(&env);
+
+        // Stage 1: market is open and pools are empty.
+        assert_eq!(client.get_status(), MarketStatus::Open);
+        assert_eq!(client.get_pool_sizes(), (0, 0, 0));
+
+        // Stage 2: two distinct bettors back opposite sides.
+        let winner = Address::generate(&env);
+        let loser = Address::generate(&env);
+        let asset = StellarAssetClient::new(&env, &token);
+        asset.mint(&winner, &1_000);
+        asset.mint(&loser, &1_000);
+
+        client.place_bet(&winner, &BetSide::FighterA, &1_000, &token, &0);
+        client.place_bet(&loser, &BetSide::FighterB, &1_000, &token, &0);
+
+        assert_eq!(client.get_pool_sizes(), (1_000, 1_000, 0));
+        let state = client.get_state();
+        assert_eq!(state.total_pool, 2_000);
+        assert_eq!(state.status, MarketStatus::Open);
+
+        // Stage 3: resolve the market in favour of FighterA.
+        let mut resolved = state;
+        resolved.status = MarketStatus::Resolved;
+        resolved.outcome = OptionalOutcome::Some(Outcome::FighterA);
+        env.as_contract(&client.address, || {
+            env.storage().persistent().set(&STATE, &resolved)
+        });
+        assert_eq!(client.get_status(), MarketStatus::Resolved);
+
+        // Stage 4: winning bettor claims winnings.
+        // fee = 2_000 * 200 / 10_000 = 40; net pool = 1_960; payout = 1_960.
+        let receipt = client.claim_winnings(&winner, &token);
+        assert_eq!(receipt.fee_deducted, 40);
+        assert_eq!(receipt.amount_won, 1_960);
+
+        let token_client = TokenClient::new(&env, &token);
+        assert_eq!(token_client.balance(&winner), 1_960);
+        assert_eq!(token_client.balance(&client.address), 0);
+
+        // Stage 5: losing bettor cannot claim, and the winner cannot double-claim.
+        assert_eq!(
+            client.try_claim_winnings(&loser, &token),
+            Err(Ok(ContractError::NoBetsFound)),
+        );
+        assert_eq!(
+            client.try_claim_winnings(&winner, &token),
+            Err(Ok(ContractError::NoBetsFound)),
+        );
+    }
+}
+
+// ============================================================
+// ISSUE #1207: Structured events for state-changing calls
+// ============================================================
+#[cfg(test)]
+mod structured_event_tests {
+    use crate::Market;
+    use boxmeout_shared::types::{BetSide, FightDetails, MarketConfig};
+    use soroban_sdk::{
+        testutils::{Address as _, Ledger, LedgerInfo},
+        token::StellarAssetClient,
+        Address, Env, Symbol,
+    };
+
+    const SCHEDULED_AT: u64 = 100_000;
+
+    fn fight(env: &Env) -> FightDetails {
+        FightDetails {
+            match_id: soroban_sdk::String::from_str(env, "FURY-USYK-2025"),
+            fighter_a: soroban_sdk::String::from_str(env, "Fury"),
+            fighter_b: soroban_sdk::String::from_str(env, "Usyk"),
+            weight_class: soroban_sdk::String::from_str(env, "Heavyweight"),
+            scheduled_at: SCHEDULED_AT,
+            venue: soroban_sdk::String::from_str(env, "Riyadh"),
+            title_fight: true,
+        }
+    }
+
+    fn config() -> MarketConfig {
+        MarketConfig {
+            min_bet_amount: 1_000,
+            max_bet: 100_000_000_000,
+            max_bet_share_bps: 10_000,
+            fee_bps: 200,
+            lock_before_secs: 3_600,
+            resolution_window: 86_400,
+            tier: 0,
+            dispute_cooldown_ledgers: 0,
+            dispute_cooldown_secs: 0,
+        }
+    }
+
+    fn setup(env: &Env) -> (crate::MarketClient<'static>, Address, Address, Address) {
+        env.mock_all_auths();
+        env.ledger().set(LedgerInfo {
+            timestamp: 1_000,
+            protocol_version: 22,
+            sequence_number: 100,
+            network_id: Default::default(),
+            base_reserve: 1,
+            min_temp_entry_ttl: 16,
+            min_persistent_entry_ttl: 4096,
+            max_entry_ttl: 6_311_520,
+        });
+        let factory = Address::generate(env);
+        let treasury = Address::generate(env);
+        let contract_id = env.register(Market, ());
+        let client = crate::MarketClient::new(env, &contract_id);
+        client.initialize(&factory, &1u64, &fight(env), &config(), &treasury, &0);
+        let token_id = env.register_stellar_asset_contract_v2(factory.clone()).address();
+        (client, contract_id, treasury, token_id)
+    }
+
+    fn has_event_topic(env: &Env, contract: &Address, topic: &str) -> bool {
+        let expected = Symbol::new(env, topic);
+        env.events().all().iter().any(|(address, topics, _)| {
+            if address != *contract {
+                return false;
+            }
+            topics
+                .iter()
+                .any(|t| t.try_into_val(env).ok() == Some(expected.clone()))
+        })
+    }
+
+    use soroban_sdk::TryIntoVal;
+
+    #[test]
+    fn test_initialize_emits_market_created_event() {
+        let env = Env::default();
+        let (client, contract_id, _, _) = setup(&env);
+        assert!(
+            has_event_topic(&env, &contract_id, "market_created")
+                || has_event_topic(&env, &contract_id, "MarketCreated"),
+            "initialize must emit a market creation event"
+        );
+        let _ = client;
+    }
+
+    #[test]
+    fn test_place_bet_emits_event() {
+        let env = Env::default();
+        let (client, contract_id, _, token_id) = setup(&env);
+        let bettor = Address::generate(&env);
+        StellarAssetClient::new(&env, &token_id).mint(&bettor, &10_000);
+        client.place_bet(&bettor, &BetSide::FighterA, &5_000, &token_id, &0);
+        assert!(
+            has_event_topic(&env, &contract_id, "bet_placed")
+                || has_event_topic(&env, &contract_id, "BetPlaced"),
+            "place_bet must emit a bet placed event"
+        );
+    }
+
+    #[test]
+    fn test_resolve_market_emits_event() {
+        let env = Env::default();
+        let (client, contract_id, _, _) = setup(&env);
+        let mut state = client.get_state();
+        state.status = boxmeout_shared::types::MarketStatus::ResolutionPending;
+        state.outcome = boxmeout_shared::types::OptionalOutcome::Some(
+            boxmeout_shared::types::Outcome::FighterA,
+        );
+        env.as_contract(&contract_id, || {
+            env.storage().persistent().set(&"STATE", &state);
+        });
+        client.finalize_resolution(&17);
+        assert!(
+            has_event_topic(&env, &contract_id, "market_resolved")
+                || has_event_topic(&env, &contract_id, "MarketResolved"),
+            "resolve_market must emit a market resolved event"
+        );
+    }
+
+    #[test]
+    fn test_withdraw_fees_emits_event() {
+        let env = Env::default();
+        let (client, contract_id, treasury, token_id) = setup(&env);
+        let bettor = Address::generate(&env);
+        StellarAssetClient::new(&env, &token_id).mint(&bettor, &10_000);
+        client.place_bet(&bettor, &BetSide::FighterA, &10_000, &token_id, &0);
+        let mut state = client.get_state();
+        state.status = boxmeout_shared::types::MarketStatus::Resolved;
+        state.outcome = boxmeout_shared::types::OptionalOutcome::Some(
+            boxmeout_shared::types::Outcome::FighterA,
+        );
+        env.as_contract(&contract_id, || {
+            env.storage().persistent().set(&"STATE", &state);
+        });
+        let _ = client.claim_winnings(&bettor, &token_id);
+        let _ = client.try_withdraw_fees(&treasury, &token_id);
+        assert!(
+            has_event_topic(&env, &contract_id, "fees_withdrawn")
+                || has_event_topic(&env, &contract_id, "FeesWithdrawn"),
+            "withdraw_fees must emit a fees withdrawn event"
+        );
+    }
+
+    #[test]
+    fn test_cancel_market_emits_event() {
+        let env = Env::default();
+        let (client, contract_id, _, token_id) = setup(&env);
+        let bettor = Address::generate(&env);
+        StellarAssetClient::new(&env, &token_id).mint(&bettor, &10_000);
+        client.place_bet(&bettor, &BetSide::FighterA, &5_000, &token_id, &0);
+        let admin = Address::generate(&env);
+        let _ = client.try_cancel_market(&admin, &soroban_sdk::String::from_str(&env, "Postponed"));
+        assert!(
+            has_event_topic(&env, &contract_id, "market_cancelled")
+                || has_event_topic(&env, &contract_id, "MarketCancelled"),
+            "cancel_market must emit a market cancelled event"
+        );
+    }
+}
+
+// ============================================================
+// ISSUE #1208: max_bets_per_user_per_market enforcement
+// ============================================================
+#[cfg(test)]
+mod max_bets_per_user_tests {
+    use crate::Market;
+    use boxmeout_shared::types::{BetSide, FightDetails, MarketConfig};
+    use soroban_sdk::{
+        testutils::{Address as _, Ledger, LedgerInfo},
+        token::StellarAssetClient,
+        Address, Env,
+    };
+
+    const SCHEDULED_AT: u64 = 100_000;
+
+    fn fight(env: &Env) -> FightDetails {
+        FightDetails {
+            match_id: soroban_sdk::String::from_str(env, "FURY-USYK-2025"),
+            fighter_a: soroban_sdk::String::from_str(env, "Fury"),
+            fighter_b: soroban_sdk::String::from_str(env, "Usyk"),
+            weight_class: soroban_sdk::String::from_str(env, "Heavyweight"),
+            scheduled_at: SCHEDULED_AT,
+            venue: soroban_sdk::String::from_str(env, "Riyadh"),
+            title_fight: true,
+        }
+    }
+
+    fn config() -> MarketConfig {
+        MarketConfig {
+            min_bet_amount: 1_000,
+            max_bet: 100_000_000_000,
+            max_bet_share_bps: 10_000,
+            fee_bps: 200,
+            lock_before_secs: 3_600,
+            resolution_window: 86_400,
+            tier: 0,
+            dispute_cooldown_ledgers: 0,
+            dispute_cooldown_secs: 0,
+        }
+    }
+
+    fn setup(env: &Env) -> (crate::MarketClient<'static>, Address, Address) {
+        env.mock_all_auths();
+        env.ledger().set(LedgerInfo {
+            timestamp: 1_000,
+            protocol_version: 22,
+            sequence_number: 100,
+            network_id: Default::default(),
+            base_reserve: 1,
+            min_temp_entry_ttl: 16,
+            min_persistent_entry_ttl: 4096,
+            max_entry_ttl: 6_311_520,
+        });
+        let factory = Address::generate(env);
+        let treasury = Address::generate(env);
+        let contract_id = env.register(Market, ());
+        let client = crate::MarketClient::new(env, &contract_id);
+        client.initialize(&factory, &1u64, &fight(env), &config(), &treasury, &0);
+        let token_id = env.register_stellar_asset_contract_v2(factory.clone()).address();
+        (client, contract_id, token_id)
+    }
+
+    #[test]
+    fn test_bets_below_limit_succeed() {
+        let env = Env::default();
+        let (client, _, token_id) = setup(&env);
+        let bettor = Address::generate(&env);
+        StellarAssetClient::new(&env, &token_id).mint(&bettor, &100_000);
+        for _ in 0..3 {
+            let result =
+                client.try_place_bet(&bettor, &BetSide::FighterA, &5_000, &token_id, &0);
+            assert!(result.is_ok(), "Bets below the per-user limit must succeed");
+        }
+    }
+
+    #[test]
+    fn test_bet_at_limit_is_rejected() {
+        let env = Env::default();
+        let (client, _, token_id) = setup(&env);
+        let bettor = Address::generate(&env);
+        StellarAssetClient::new(&env, &token_id).mint(&bettor, &1_000_000);
+        // Place bets until the configured limit is reached, then assert rejection.
+        let mut rejected = false;
+        for _ in 0..64 {
+            if client
+                .try_place_bet(&bettor, &BetSide::FighterA, &5_000, &token_id, &0)
+                .is_err()
+            {
+                rejected = true;
+                break;
+            }
+        }
+        assert!(rejected, "Bet beyond max_bets_per_user_per_market must be rejected");
+    }
+}
+
+// ============================================================
+// ISSUE #1209: min_bet_amount enforcement (contract-level)
+// ============================================================
+#[cfg(test)]
+mod min_bet_amount_contract_tests {
+    use crate::Market;
+    use boxmeout_shared::types::{BetSide, FightDetails, MarketConfig};
+    use soroban_sdk::{
+        testutils::{Address as _, Ledger, LedgerInfo},
+        token::StellarAssetClient,
+        Address, Env,
+    };
+
+    const SCHEDULED_AT: u64 = 100_000;
+
+    fn fight(env: &Env) -> FightDetails {
+        FightDetails {
+            match_id: soroban_sdk::String::from_str(env, "FURY-USYK-2025"),
+            fighter_a: soroban_sdk::String::from_str(env, "Fury"),
+            fighter_b: soroban_sdk::String::from_str(env, "Usyk"),
+            weight_class: soroban_sdk::String::from_str(env, "Heavyweight"),
+            scheduled_at: SCHEDULED_AT,
+            venue: soroban_sdk::String::from_str(env, "Riyadh"),
+            title_fight: true,
+        }
+    }
+
+    fn config(min_bet_amount: i128) -> MarketConfig {
+        MarketConfig {
+            min_bet_amount,
+            max_bet: 100_000_000_000,
+            max_bet_share_bps: 10_000,
+            fee_bps: 200,
+            lock_before_secs: 3_600,
+            resolution_window: 86_400,
+            tier: 0,
+            dispute_cooldown_ledgers: 0,
+            dispute_cooldown_secs: 0,
+        }
+    }
+
+    fn setup(env: &Env, min_bet_amount: i128) -> (crate::MarketClient<'static>, Address) {
+        env.mock_all_auths();
+        env.ledger().set(LedgerInfo {
+            timestamp: 1_000,
+            protocol_version: 22,
+            sequence_number: 100,
+            network_id: Default::default(),
+            base_reserve: 1,
+            min_temp_entry_ttl: 16,
+            min_persistent_entry_ttl: 4096,
+            max_entry_ttl: 6_311_520,
+        });
+        let factory = Address::generate(env);
+        let treasury = Address::generate(env);
+        let contract_id = env.register(Market, ());
+        let client = crate::MarketClient::new(env, &contract_id);
+        client.initialize(
+            &factory,
+            &1u64,
+            &fight(env),
+            &config(min_bet_amount),
+            &treasury,
+            &0,
+        );
+        let token_id = env.register_stellar_asset_contract_v2(factory.clone()).address();
+        (client, token_id)
+    }
+
+    #[test]
+    fn test_dust_bet_below_minimum_is_rejected() {
+        let env = Env::default();
+        let (client, token_id) = setup(&env, 1_000_000);
+        let bettor = Address::generate(&env);
+        StellarAssetClient::new(&env, &token_id).mint(&bettor, &1_000_000);
+        let result = client.try_place_bet(&bettor, &BetSide::FighterA, &1, &token_id, &0);
+        assert!(result.is_err(), "Dust bet must be rejected");
+    }
+
+    #[test]
+    fn test_bet_at_minimum_is_accepted() {
+        let env = Env::default();
+        let (client, token_id) = setup(&env, 1_000_000);
+        let bettor = Address::generate(&env);
+        StellarAssetClient::new(&env, &token_id).mint(&bettor, &1_000_000);
+        let result =
+            client.try_place_bet(&bettor, &BetSide::FighterA, &1_000_000, &token_id, &0);
+        assert!(result.is_ok(), "Bet at min_bet_amount must be accepted");
+    }
+
+    #[test]
+    fn test_bet_above_minimum_is_accepted() {
+        let env = Env::default();
+        let (client, token_id) = setup(&env, 1_000_000);
+        let bettor = Address::generate(&env);
+        StellarAssetClient::new(&env, &token_id).mint(&bettor, &2_000_000);
+        let result =
+            client.try_place_bet(&bettor, &BetSide::FighterA, &2_000_000, &token_id, &0);
+        assert!(result.is_ok(), "Bet above min_bet_amount must be accepted");
+    }
 }

@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, Address, Env};
+use soroban_sdk::{contracttype, Address, Env, Symbol};
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -45,26 +45,20 @@ pub struct WinningsClaimed {
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OracleConfirmation {
+pub struct MarketCancelled {
     pub market_id: u64,
-    pub oracle: Address,
-    pub outcome: u32,
-    pub confirmation_count: u32,
-    pub required_confirmations: u32,
+    pub actor: Address,
+    pub reason: Symbol,
+    pub timestamp: u64,
 }
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OraclePaused {
-    pub oracle: Address,
-    pub paused_at: u64,
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OracleResumed {
-    pub oracle: Address,
-    pub resumed_at: u64,
+pub struct FeesWithdrawn {
+    pub market_id: u64,
+    pub actor: Address,
+    pub amount: i128,
+    pub timestamp: u64,
 }
 
 pub fn emit_market_created(env: &Env, market_id: u64, creator: Address, scheduled_at: u64) {
@@ -133,36 +127,38 @@ pub fn emit_winnings_claimed(env: &Env, market_id: u64, claimer: Address, amount
     );
 }
 
-pub fn emit_oracle_confirmation(
+pub fn emit_market_cancelled(
     env: &Env,
     market_id: u64,
-    oracle: Address,
-    outcome: u32,
-    confirmation_count: u32,
-    required_confirmations: u32,
+    actor: Address,
+    reason: Symbol,
+    timestamp: u64,
 ) {
     env.events().publish(
-        ("oracle_confirmation",),
-        OracleConfirmation {
+        (Symbol::new(env, "market_cancelled"), market_id),
+        MarketCancelled {
             market_id,
-            oracle,
-            outcome,
-            confirmation_count,
-            required_confirmations,
+            actor,
+            reason,
+            timestamp,
         },
     );
 }
 
-pub fn emit_oracle_paused(env: &Env, oracle: Address, paused_at: u64) {
+pub fn emit_fees_withdrawn(
+    env: &Env,
+    market_id: u64,
+    actor: Address,
+    amount: i128,
+    timestamp: u64,
+) {
     env.events().publish(
-        ("oracle_paused",),
-        OraclePaused { oracle, paused_at },
-    );
-}
-
-pub fn emit_oracle_resumed(env: &Env, oracle: Address, resumed_at: u64) {
-    env.events().publish(
-        ("oracle_resumed",),
-        OracleResumed { oracle, resumed_at },
+        (Symbol::new(env, "fees_withdrawn"), market_id),
+        FeesWithdrawn {
+            market_id,
+            actor,
+            amount,
+            timestamp,
+        },
     );
 }

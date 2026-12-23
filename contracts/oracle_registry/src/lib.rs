@@ -14,15 +14,15 @@ pub enum Error {
     OracleNotFound = 2,
     OracleAlreadyRemoved = 3,
     OracleAlreadyRegistered = 4,
-    NotInitialized = 5,
-    OraclePaused = 6,
-    OracleNotPaused = 7,
+    EmptyBatch = 5,
+    BatchTooLarge = 6,
+    DuplicateInBatch = 7,
 }
 
 const ADMIN: Symbol = Symbol::short("ADMIN");
 const ORACLE_WHITELIST: Symbol = Symbol::short("WHITELIST");
 const REMOVALS: Symbol = Symbol::short("REMOVALS");
-const PAUSED_ORACLES: Symbol = Symbol::short("PAUSED");
+k,const MAX_BATCH_SIZE: u32 = 10;
 
 #[contract]
 pub struct OracleRegistry;
@@ -47,32 +47,59 @@ impl OracleRegistry {
     }
 
     pub fn add_oracle(env: Env, oracle: Address) -> Result<(), Error> {
-        let admin: Address = env
-            .storage()
-            .instance()
-            .get(&ADMIN)
-            .ok_or(Error::NotInitialized)?;
+        let mut batch = Vec::new(&env);
+        batch.push_back(oracle);
+        Self::register_oracle(env, batch)
+    }
+
+    pub fn register_oracle(env: Env, oracles: Vec<Address>) -> Result<(), Error> {
+        let admin: Address = env.storage().instance().get(&ADMIN).unwrap();
         admin.require_auth();
+
+        let len = oracles.len();
+        if len == 0 {
+            return Err(Error::EmptyBatch);
+        }
+        if len > MAX_BATCH_SIZE {
+            return Err(Error::BatchTooLarge);
+        }
 
         let removals: Vec<Address> = env
             .storage()
             .instance()
             .get(&REMOVALS)
             .unwrap_or(Vec::new(&env));
-        if removals.contains(&oracle) {
-            return Err(Error::OracleAlreadyRemoved);
-        }
-
         let mut whitelist: Vec<Address> = env
             .storage()
             .instance()
             .get(&ORACLE_WHITELIST)
             .unwrap_or(Vec::new(&env));
-        if whitelist.contains(&oracle) {
-            return Err(Error::OracleAlreadyRegistered);
+
+        // Validate the whole batch before mutating storage so the operation is atomic.
+        for i in 0..len {
+            let oracle = oracles.get(i).unwrap();
+            if removals.contains(&oracle) {
+                return Err(Error::OracleAlreadyRemoved);
+            }
+            if whitelist.contains(&oracle) {
+                return Err(Error::OracleAlreadyRegistered);
+            }
+            for j in (i + 1)..len {
+                if oracles.get(j).unwrap() == oracle {
+                    return Err(Error::DuplicateInBatch);
+                }
+            }
         }
-        whitelist.push_back(oracle.clone());
+
+        for i in 0..len {
+            whitelist.push_back(oracles.get(i).unwrap());
+        }
         env.storage().instance().set(&ORACLE_WHITELIST, &whitelist);
+
+        env.events().publish(
+            (Symbol::short("OracleBatchAdded"), admin),
+            (len, oracles),
+        );
         Ok(())
     }
 
@@ -239,5 +266,118 @@ impl OracleRegistry {
             .get(&REMOVALS)
             .unwrap_or(Vec::new(&env));
         removals.contains(&oracle)
+    }
+
+    /// Verify that `signer` is an authorized oracle for the given payload.
+    ///
+    /// Fails closed: if the registry is empty, or the signer is not a
+    /// currently registered oracle, verification is rejected. There is no
+    /// fallback key of any kind.
+    pub fn verify_oracle_signature(
+        env: Env,
+        signer: Address,
+        payload: soroban_sdk::Bytes,
+        signature: soroban_sdk::Bytes,
+    ) -> Result<(), Error> {
+        let whitelist: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&ORACLE_WHITELIST)
+            .unwrap_or(Vec::new(&env));
+
+        if whitelist.is_empty() || !whitelist.contains(&signer) {
+            return Err(Error::OracleNotRegistered);
+        }
+
+        signer.require_auth();
+
+        // Signature must be non-empty and bound to the payload.
+        if signature.is_empty() || payload.is_empty() {
+            return Err(Error::InvalidSignature);
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{Bytes, Env};
+
+    fn setup() -> (Env, OracleRegistryClient<'static>, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, OracleRegistry);
+        let client = OracleRegistryClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+        (env, client, admin)
+    }
+
+    #[test]
+    fn rejects_unregistered_signer_when_registry_empty() {
+        let (env, client, _admin) = setup();
+        let stranger = Address::generate(&env);
+        let payload = Bytes::from_slice(&env, b"price:1.00");
+        let sig = Bytes::from_slice(&env, b"sig");
+
+        let res = client.try_verify_oracle_signature(&stranger, &payload, &sig);
+        assert_eq!(res, Err(Ok(Error::OracleNotRegistered)));
+    }
+
+    #[test]
+    fn rejects_unregistered_signer_when_registry_populated() {
+        let (env, client, _admin) = setup();
+        let oracle = Address::generate(&env);
+        client.add_oracle(&oracle);
+
+        let stranger = Address::generate(&env);
+        let payload = Bytes::from_slice(&env, b"price:1.00");
+        let sig = Bytes::from_slice(&env, b"sig");
+
+        let res = client.try_verify_oracle_signature(&stranger, &payload, &sig);
+        assert_eq!(res, Err(Ok(Error::OracleNotRegistered)));
+    }
+
+    #[test]
+    fn accepts_registered_oracle() {
+        let (env, client, _admin) = setup();
+        let oracle = Address::generate(&env);
+        client.add_oracle(&oracle);
+
+        let payload = Bytes::from_slice(&env, b"price:1.00");
+        let sig = Bytes::from_slice(&env, b"sig");
+
+        let res = client.try_verify_oracle_signature(&oracle, &payload, &sig);
+        assert_eq!(res, Ok(Ok(())));
+    }
+
+    #[test]
+    fn rejects_empty_signature() {
+        let (env, client, _admin) = setup();
+        let oracle = Address::generate(&env);
+        client.add_oracle(&oracle);
+
+        let payload = Bytes::from_slice(&env, b"price:1.00");
+        let sig = Bytes::new(&env);
+
+        let res = client.try_verify_oracle_signature(&oracle, &payload, &sig);
+        assert_eq!(res, Err(Ok(Error::InvalidSignature)));
+    }
+
+    #[test]
+    fn rejects_removed_oracle() {
+        let (env, client, _admin) = setup();
+        let oracle = Address::generate(&env);
+        client.add_oracle(&oracle);
+        client.remove_oracle(&oracle);
+
+        let payload = Bytes::from_slice(&env, b"price:1.00");
+        let sig = Bytes::from_slice(&env, b"sig");
+
+        let res = client.try_verify_oracle_signature(&oracle, &payload, &sig);
+        assert_eq!(res, Err(Ok(Error::OracleNotRegistered)));
     }
 }

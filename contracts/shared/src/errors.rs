@@ -69,6 +69,8 @@ pub enum ContractError {
     InvalidAmount = 27,
     /// Bet would exceed the bettor's configured share of the market pool
     BetLimitExceeded = 28,
+    /// Bettor has reached the per-market bet count limit
+    MaxBetsPerUserExceeded = 29,
 
     // ── Oracle / Resolution ────────────────────────────────
     /// Oracle signature verification failed
@@ -111,12 +113,10 @@ pub enum ContractError {
     WasmHashNotSet = 53,
     /// Oracle address is not on the factory whitelist
     OracleNotWhitelisted = 54,
-    /// Oracle has been paused by the admin and cannot submit resolutions
-    OraclePaused = 55,
-    /// Resolution attempted before the required number of oracle confirmations was reached
-    InsufficientConfirmations = 56,
-    /// Configured required_confirmations value is zero or out of range
-    InvalidConfirmationThreshold = 57,
+    /// Too many oracle addresses were supplied in a single batch registration
+    TooManyOracles = 55,
+    /// Oracle batch registration was called with an empty address list
+    EmptyOracleList = 56,
 
     // ── Reentrancy ─────────────────────────────────────────
     /// A claim or refund transfer is already in progress
